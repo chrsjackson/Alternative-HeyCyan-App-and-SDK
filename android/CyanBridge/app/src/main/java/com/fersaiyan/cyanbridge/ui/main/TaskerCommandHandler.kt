@@ -6,7 +6,12 @@ import android.widget.Toast
 import com.fersaiyan.cyanbridge.MainActivity
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
 
-/** Runs Tasker commands delivered to the main screen through the legacy HeyCyan controls. */
+/**
+ * Runs commands delivered to the main screen through the legacy HeyCyan controls.
+ *
+ * Only intents the app sent itself (stamped with [InternalIntentToken]) are run: MainActivity is
+ * exported, and these commands start recording or the camera on the glasses.
+ */
 internal class TaskerCommandHandler(
     host: MainScreenHost,
     private val controls: LegacyControlsHost,
@@ -18,6 +23,12 @@ internal class TaskerCommandHandler(
         val command = startIntent.getStringExtra(MainActivity.EXTRA_TASKER_COMMAND)
 
         if (!isFromTaskerAction && command.isNullOrBlank()) {
+            return
+        }
+
+        if (!InternalIntentToken.isTrusted(startIntent)) {
+            Log.w("TaskerCommand", "Ignoring command '$command' from an intent the app did not send")
+            startIntent.removeExtra(MainActivity.EXTRA_TASKER_COMMAND)
             return
         }
 

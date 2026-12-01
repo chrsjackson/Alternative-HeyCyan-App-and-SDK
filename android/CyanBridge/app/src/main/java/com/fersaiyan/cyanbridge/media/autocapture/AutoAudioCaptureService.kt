@@ -19,6 +19,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.fersaiyan.cyanbridge.MainActivity
+import com.fersaiyan.cyanbridge.ui.main.MainActivityIntents
 import com.fersaiyan.cyanbridge.R
 import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
@@ -472,9 +473,7 @@ class AutoAudioCaptureService : Service() {
 
         // Use the same pathway as the UI button: MainActivity handles the tasker command
         // and triggers btnDataDownload -> startDataDownload.
-        val intent = Intent(this, MainActivity::class.java).apply {
-            action = MainActivity.actionTaskerCommand(packageName)
-            putExtra(MainActivity.EXTRA_TASKER_COMMAND, "data_download")
+        val intent = MainActivityIntents.taskerCommand(this, "data_download").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
 
