@@ -1,7 +1,9 @@
 package com.fersaiyan.cyanbridge.localagent.actions
 
+import com.fersaiyan.cyanbridge.data.local.entity.PendingAction
 import com.fersaiyan.cyanbridge.localagent.LocalAgentAction
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LocalAgentApprovalCoordinatorTest {
@@ -49,5 +51,24 @@ class LocalAgentApprovalCoordinatorTest {
             LocalAgentActionManager.Risk.HIGH,
             LocalAgentActionManager.classifyRisk(action),
         )
+    }
+
+    private fun pending(id: Long, ts: Long) =
+        PendingAction(id = id, ts = ts, source = "tasker_agent", actionJson = "{}", status = "pending")
+
+    @Test
+    fun replyForANamedActionNeverFallsBackToTheOldest() {
+        // A stale call left pending by a timed-out task, then the action being asked about now.
+        val queue = listOf(pending(id = 7, ts = 1_000), pending(id = 12, ts = 2_000))
+
+        assertEquals(12L, LocalAgentApprovalCoordinator.selectPending(queue, actionId = 12)?.id)
+        assertNull(LocalAgentApprovalCoordinator.selectPending(queue, actionId = 99))
+    }
+
+    @Test
+    fun replyWithoutAnActionUsesTheOldestPending() {
+        val queue = listOf(pending(id = 7, ts = 1_000), pending(id = 12, ts = 2_000))
+        assertEquals(7L, LocalAgentApprovalCoordinator.selectPending(queue, actionId = null)?.id)
+        assertNull(LocalAgentApprovalCoordinator.selectPending(emptyList(), actionId = null))
     }
 }

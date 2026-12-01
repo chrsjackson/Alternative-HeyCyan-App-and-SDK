@@ -41,17 +41,29 @@ object LocalAgentApprovalCoordinator {
         }
     }
 
-    suspend fun handleReply(context: Context, reply: String): ReplyResult {
+    /**
+     * Applies a yes/no [reply] to one pending action. With [actionId] (the action the user was asked
+     * about) only that row is touched, and nothing happens if it is no longer pending. Without it,
+     * the oldest pending row is used, which is what the Pending Actions queue shows first.
+     */
+    suspend fun handleReply(context: Context, reply: String, actionId: Long? = null): ReplyResult {
         return when (val kind = classifyReply(reply)) {
             ReplyKind.UNKNOWN -> ReplyResult(kind = kind, detail = "approval_reply_not_understood")
-            ReplyKind.REJECT -> rejectOldestPending(context)
-            ReplyKind.APPROVE -> approveOldestPending(context)
+            ReplyKind.REJECT -> rejectPending(context, actionId)
+            ReplyKind.APPROVE -> approvePending(context, actionId)
         }
     }
 
-    suspend fun approveOldestPending(context: Context): ReplyResult {
+    /** The row a reply applies to: exactly [actionId] while it is still pending, else the oldest pending row. */
+    internal fun selectPending(pending: List<PendingAction>, actionId: Long?): PendingAction? =
+        if (actionId != null) pending.firstOrNull { it.id == actionId } else pending.firstOrNull()
+
+    private suspend fun findPending(actionId: Long?): PendingAction? =
+        selectPending(MyApplication.database.pendingActionDao().getActionsByStatus("pending"), actionId)
+
+    suspend fun approvePending(context: Context, actionId: Long? = null): ReplyResult {
         val dao = MyApplication.database.pendingActionDao()
-        val pending = dao.getActionsByStatus("pending").firstOrNull()
+        val pending = findPending(actionId)
             ?: return ReplyResult(ReplyKind.APPROVE, detail = "no_pending_action")
 
         pending.status = "approved"
@@ -63,7 +75,7 @@ object LocalAgentApprovalCoordinator {
             pending.status = "executed"
             pending.result = "parse_failed"
             dao.update(pending)
-            resumePlanner(context, rejected = true)
+            resumePlanner(context, pending.id, rejected = true)
             return ReplyResult(ReplyKind.APPROVE, pending, executed = false, detail = "parse_failed")
         }
 
@@ -97,7 +109,7 @@ object LocalAgentApprovalCoordinator {
         pending.status = "executed"
         pending.result = results.joinToString("; ")
         dao.update(pending)
-        resumePlanner(context, rejected = !allSucceeded)
+        resumePlanner(context, pending.id, rejected = !allSucceeded)
         return ReplyResult(
             kind = ReplyKind.APPROVE,
             action = pending,
@@ -106,14 +118,14 @@ object LocalAgentApprovalCoordinator {
         )
     }
 
-    suspend fun rejectOldestPending(context: Context): ReplyResult {
+    suspend fun rejectPending(context: Context, actionId: Long? = null): ReplyResult {
         val dao = MyApplication.database.pendingActionDao()
-        val pending = dao.getActionsByStatus("pending").firstOrNull()
+        val pending = findPending(actionId)
             ?: return ReplyResult(ReplyKind.REJECT, detail = "no_pending_action")
         pending.status = "rejected"
         pending.result = "rejected_by_user"
         dao.update(pending)
-        resumePlanner(context, rejected = true)
+        resumePlanner(context, pending.id, rejected = true)
         return ReplyResult(
             kind = ReplyKind.REJECT,
             action = pending,
@@ -122,10 +134,11 @@ object LocalAgentApprovalCoordinator {
         )
     }
 
-    private fun resumePlanner(context: Context, rejected: Boolean) {
+    private fun resumePlanner(context: Context, actionId: Long, rejected: Boolean) {
         val intent = Intent(context, TaskerLocalAgentService::class.java).apply {
             action = LocalAgentIntents.ACTION_RESUME_AFTER_APPROVAL
             putExtra(LocalAgentIntents.EXTRA_REJECTED, rejected)
+            putExtra(LocalAgentIntents.EXTRA_PENDING_ACTION_ID, actionId)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
         else context.startService(intent)

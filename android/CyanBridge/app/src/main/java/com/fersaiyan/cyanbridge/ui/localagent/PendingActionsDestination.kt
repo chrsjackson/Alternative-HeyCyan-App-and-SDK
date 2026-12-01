@@ -49,8 +49,8 @@ private class AndroidPendingActionsPlatform(private val context: Context) : Pend
     override suspend fun pendingActions(): List<PendingAction> =
         withContext(Dispatchers.IO) { MyApplication.database.pendingActionDao().getActionsByStatus("pending") }
 
-    override suspend fun reply(approve: Boolean): PendingActionReply {
-        val result = LocalAgentApprovalCoordinator.handleReply(context, if (approve) "yes" else "no")
+    override suspend fun reply(approve: Boolean, actionId: Long): PendingActionReply {
+        val result = LocalAgentApprovalCoordinator.handleReply(context, if (approve) "yes" else "no", actionId)
         return PendingActionReply(result.action?.id, result.executed)
     }
 
