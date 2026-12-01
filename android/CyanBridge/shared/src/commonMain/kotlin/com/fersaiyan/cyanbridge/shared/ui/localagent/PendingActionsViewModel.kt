@@ -11,14 +11,14 @@ import com.fersaiyan.cyanbridge.localagent.LocalAgentActionParser
 import com.fersaiyan.cyanbridge.shared.ui.UiMessage
 import kotlinx.coroutines.launch
 
-/** What the platform did with an approval reply: the oldest pending action, and whether it ran. */
+/** What the platform did with an approval reply: the action it applied to, and whether it ran. */
 data class PendingActionReply(val actionId: Long?, val executed: Boolean)
 
 interface PendingActionsPlatform {
     suspend fun pendingActions(): List<PendingAction>
 
-    /** Approves or rejects the oldest pending action. */
-    suspend fun reply(approve: Boolean): PendingActionReply
+    /** Approves or rejects pending action [actionId], the one on screen; nothing happens if it is no longer pending. */
+    suspend fun reply(approve: Boolean, actionId: Long): PendingActionReply
     fun formatTimestamp(ms: Long): String
 
     /** Indents a JSON object; other text comes back unchanged. */
@@ -26,7 +26,7 @@ interface PendingActionsPlatform {
     fun showMessage(message: UiMessage)
 }
 
-/** The Local Agent's approval queue: the oldest pending action, approved or rejected one at a time. */
+/** The Local Agent's approval queue: the oldest pending action is shown, and approved or rejected one at a time. */
 class PendingActionsViewModel(private val platform: PendingActionsPlatform) : ViewModel() {
     var pendingCount by mutableStateOf(0)
         private set
@@ -34,6 +34,9 @@ class PendingActionsViewModel(private val platform: PendingActionsPlatform) : Vi
         private set
     var hasPendingAction by mutableStateOf(false)
         private set
+
+    /** The action on screen: Approve and Reject apply to this one, not whatever is oldest by then. */
+    private var shownActionId: Long? = null
 
     init {
         refresh()
@@ -44,14 +47,16 @@ class PendingActionsViewModel(private val platform: PendingActionsPlatform) : Vi
             val pending = platform.pendingActions()
             pendingCount = pending.size
             val current = pending.firstOrNull()
+            shownActionId = current?.id
             hasPendingAction = current != null
             renderedAction = current?.let(::render) ?: NO_PENDING_ACTIONS
         }
     }
 
     fun approve() {
+        val actionId = shownActionId ?: return platform.showMessage(UiMessage("No pending action"))
         viewModelScope.launch {
-            val reply = platform.reply(approve = true)
+            val reply = platform.reply(approve = true, actionId = actionId)
             val message = when {
                 reply.actionId == null -> "No pending action"
                 reply.executed -> "Executed action #${reply.actionId}"
@@ -63,8 +68,9 @@ class PendingActionsViewModel(private val platform: PendingActionsPlatform) : Vi
     }
 
     fun reject() {
+        val actionId = shownActionId ?: return platform.showMessage(UiMessage("No pending action"))
         viewModelScope.launch {
-            val reply = platform.reply(approve = false)
+            val reply = platform.reply(approve = false, actionId = actionId)
             platform.showMessage(UiMessage(if (reply.actionId != null) "Rejected action #${reply.actionId}" else "No pending action"))
             refresh()
         }
