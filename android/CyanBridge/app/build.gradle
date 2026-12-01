@@ -139,6 +139,8 @@ android {
         ]
         // True only for -PmetaDatZeroAppId: registration can then only use Developer Mode.
         buildConfigField "boolean", "META_DAT_DEVELOPER_CONFIGURATION", metaDatZeroAppId.toString()
+        // False when no GitHub Packages token was found: Meta Ray-Ban code is then the stubs in src/metadatoff.
+        buildConfigField "boolean", "META_DAT_ENABLED", metaDatEnabled.toString()
         buildConfigField "boolean", "SHARED_GEMMA_PROTOTYPE", (providers.gradleProperty("sharedGemmaPrototype").orNull == "true").toString()
         buildConfigField "boolean", "LITERT_DECISION_PROTOTYPE", (providers.gradleProperty("liteRtDecisionPrototype").orNull == "true").toString()
         buildConfigField "boolean", "LITERT_NPU_RUNTIME", (localLiteRtNpuAarPath != null).toString()
@@ -268,6 +270,18 @@ android {
             java.srcDir("src/litertlm${liteRtLmVersion.replace(".", "")}/java")
             // CompiledModel NPU models need the NPU runtime AAR; otherwise a stub reports "unavailable".
             java.srcDir(localLiteRtNpuAarPath != null ? "src/litertnpu/java" : "src/litertnpuoff/java")
+            // Meta Wearables DAT code needs the SDK from GitHub Packages (a token). Without one the
+            // app builds with src/metadatoff stubs that report Meta as not included in this build.
+            java.srcDir(metaDatEnabled ? "src/metadat/java" : "src/metadatoff/java")
+        }
+        if (metaDatEnabled) {
+            // Tests that call the Meta SDK directly (its types, MockDeviceKit, the debug mock flow).
+            test {
+                java.srcDir("src/testMetaDat/java")
+            }
+            androidTest {
+                java.srcDir("src/androidTestMetaDat/java")
+            }
         }
     }
 

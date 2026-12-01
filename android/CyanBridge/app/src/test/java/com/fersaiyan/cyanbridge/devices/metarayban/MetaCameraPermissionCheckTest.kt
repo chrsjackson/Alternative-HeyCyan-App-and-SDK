@@ -1,7 +1,6 @@
 package com.fersaiyan.cyanbridge.devices.metarayban
 
 import android.Manifest
-import com.meta.wearable.dat.core.types.PermissionError
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,7 +9,7 @@ class MetaCameraPermissionCheckTest {
     @Test fun registrationConnectionRaceRetriesUntilGranted() = runTest {
         var calls = 0
         val result = checkMetaCameraPermissionWithRetry {
-            if (++calls < 4) MetaCameraPermissionCheck.Failed(PermissionError.NO_DEVICE_WITH_CONNECTION, "All discovered devices are powered off or disconnected")
+            if (++calls < 4) MetaCameraPermissionCheck.Failed(reconnecting = true, "All discovered devices are powered off or disconnected")
             else MetaCameraPermissionCheck.Granted
         }
         assertEquals(MetaCameraPermissionCheck.Granted, result)
@@ -25,11 +24,11 @@ class MetaCameraPermissionCheckTest {
 
     @Test fun disconnectedAndMissingAppNeverBecomeSyntheticSuccess() = runTest {
         var calls = 0
-        val disconnected = MetaCameraPermissionCheck.Failed(PermissionError.NO_DEVICE_WITH_CONNECTION, "disconnected")
+        val disconnected = MetaCameraPermissionCheck.Failed(reconnecting = true, "disconnected")
         assertEquals(disconnected, checkMetaCameraPermissionWithRetry(attempts = 3) { calls++; disconnected })
         assertEquals(3, calls)
         calls = 0
-        val missingApp = MetaCameraPermissionCheck.Failed(PermissionError.META_AI_NOT_INSTALLED, "Meta AI not installed")
+        val missingApp = MetaCameraPermissionCheck.Failed(reconnecting = false, "Meta AI not installed")
         assertEquals(missingApp, checkMetaCameraPermissionWithRetry { calls++; missingApp })
         assertEquals(1, calls)
     }
