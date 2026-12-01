@@ -161,9 +161,17 @@ class EyevueWifiTransport(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             throw IOException("Eyevue AP transport requires Android 10 or newer")
         }
+        // Like the official app: wait until the glasses' AP shows in a fresh scan and pin its BSSID.
+        val bssid = awaitFreshApBssid(ssid)
+        Log.i(
+            TAG,
+            if (bssid != null) "Eyevue AP $ssid seen in a fresh scan; pinning its BSSID"
+            else "Eyevue AP $ssid not seen in a fresh scan; requesting by SSID only",
+        )
         val specifier = android.net.wifi.WifiNetworkSpecifier.Builder()
             .setSsid(ssid)
             .setWpa2Passphrase(password)
+            .apply { bssid?.let { runCatching { setBssid(android.net.MacAddress.fromString(it)) } } }
             .build()
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -225,6 +233,37 @@ class EyevueWifiTransport(
                 }
             }
         }
+    }
+
+    /**
+     * Scans until [ssid] appears in a result newer than this call, as [EyevueApScanPolicy] describes.
+     * Returns null (request by SSID alone) if it never shows or scan results cannot be read.
+     */
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private suspend fun awaitFreshApBssid(ssid: String): String? {
+        val wifi = com.fersaiyan.cyanbridge.network.DeviceWifi.wifiManager(context) ?: return null
+        val sinceMicros = android.os.SystemClock.elapsedRealtime() * 1000L
+        repeat(EyevueApScanPolicy.MAX_SCANS) {
+            // startScan is throttled for apps; cached results still pick up the system's own scans.
+            runCatching { wifi.startScan() }
+            delay(EyevueApScanPolicy.SCAN_INTERVAL_MS)
+            val candidates = runCatching {
+                wifi.scanResults.orEmpty().map { result ->
+                    EyevueApScanCandidate(
+                        ssid = result.SSID.orEmpty(),
+                        bssid = result.BSSID.orEmpty(),
+                        level = result.level,
+                        timestampMicros = result.timestamp,
+                    )
+                }
+            }.getOrElse { error ->
+                Log.w(TAG, "Cannot read Wi-Fi scan results: ${error.message}")
+                return null
+            }
+            EyevueApScanPolicy.freshBssid(candidates, ssid, sinceMicros)?.let { return it }
+        }
+        return null
     }
 
     @SuppressLint("MissingPermission")
