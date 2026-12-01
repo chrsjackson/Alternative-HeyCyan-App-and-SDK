@@ -78,6 +78,10 @@ internal class VendorMediaSyncController(
             Toast.makeText(activity, "Connect to Eyevue over Bluetooth first.", Toast.LENGTH_LONG).show()
             return
         }
+        com.fersaiyan.cyanbridge.network.DeviceWifi.unavailableMessage(activity)?.let { message ->
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+            return
+        }
         if (GlassesSessionCoordinator.currentSession() != null) {
             Toast.makeText(activity, "Another glasses session is already active.", Toast.LENGTH_SHORT).show()
             return

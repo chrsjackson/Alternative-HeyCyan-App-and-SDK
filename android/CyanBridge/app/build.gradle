@@ -20,6 +20,16 @@ plugins {
     alias(libs.plugins.kotlin.compose.compiler)
 }
 
+def localProperties = new Properties()
+def localPropertiesFile = rootProject.file("local.properties")
+if (localPropertiesFile.exists()) {
+    localProperties.load(new FileInputStream(localPropertiesFile))
+}
+def metaGithubToken = System.getenv("META_GITHUB_TOKEN")
+        ?: System.getenv("GITHUB_TOKEN")
+        ?: localProperties.getProperty("github_token")
+def metaDatEnabled = metaGithubToken != null && !metaGithubToken.trim().isEmpty()
+
 /** LibVLC's old STL cannot satisfy Meta fbjni. Keep VLC code, use the shared modern STL. */
 @CacheableTransform
 abstract class VlcWithoutBundledStl implements TransformAction<TransformParameters.None> {
@@ -63,7 +73,10 @@ dependencies {
 }
 
 configurations.configureEach {
-    if (name.endsWith('RuntimeClasspath')) attributes.attribute(vlcStlAttribute, 'external')
+    // Only Meta DAT (fbjni) brings the modern libc++_shared.so. Without it (no GitHub Packages
+    // token) nothing else ships one, so stripping VLC's left libvlc.so unable to load
+    // ("library libc++_shared.so not found") and live video could never play.
+    if (metaDatEnabled && name.endsWith('RuntimeClasspath')) attributes.attribute(vlcStlAttribute, 'external')
     // Full protobuf includes GeneratedMessageLite and is required by the MoYoung SDK's
     // GeneratedMessage classes. Do not package Meta DAT's duplicate javalite runtime.
     exclude group: 'com.google.protobuf', module: 'protobuf-javalite'
@@ -81,15 +94,6 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
-def localProperties = new Properties()
-def localPropertiesFile = rootProject.file("local.properties")
-if (localPropertiesFile.exists()) {
-    localProperties.load(new FileInputStream(localPropertiesFile))
-}
-def metaGithubToken = System.getenv("META_GITHUB_TOKEN")
-        ?: System.getenv("GITHUB_TOKEN")
-        ?: localProperties.getProperty("github_token")
-def metaDatEnabled = metaGithubToken != null && !metaGithubToken.trim().isEmpty()
 def testAbi = providers.gradleProperty("testAbi").orNull
 // LiteRT-LM runtime line. 0.18.0 adds EmbeddingEngine (EmbeddingGemma 2 text/audio)
 // and ModelInfo; version-specific calls live in src/litertlm<version>/java.
