@@ -79,6 +79,18 @@ internal class GlassesSessionGuard(
         return permit
     }
 
+    /**
+     * Releases [permit] if its response has not arrived after [timeoutMs].
+     *
+     * The vendor SDK keeps one `glassesControl` callback (respMap[65]) and every later
+     * `glassesControl` call replaces it, including the many calls that hold no permit (settings
+     * reads, the Wi-Fi IP poll, photo triggers). A response can therefore be delivered to another
+     * caller, or never come at all, and the permit's own callback never runs. Holding the permit
+     * until a Bluetooth reconnect then blocked every exclusive session: live preview, media sync
+     * and firmware update answered "Waiting for the current glasses command to finish." for as
+     * long as the glasses stayed connected. Releasing is idempotent, so a late response that also
+     * releases is harmless (AutoAudioCaptureService does the same for its audio command).
+     */
     fun warnIfBackgroundGlassesCommandTimesOut(
         permit: BackgroundGlassesCommandPermit,
         timeoutMs: Long = ONE_SHOT_BLE_COMMAND_TIMEOUT_MS,
@@ -88,8 +100,9 @@ internal class GlassesSessionGuard(
             if (GlassesSessionCoordinator.isBackgroundCommandActive(permit)) {
                 Log.w(
                     "GlassesSession",
-                    "Glasses command timed out; keeping the SDK response slot isolated until its response or Bluetooth reconnect",
+                    "Glasses command got no response after ${timeoutMs}ms; releasing its SDK slot",
                 )
+                GlassesSessionCoordinator.releaseBackgroundCommand(permit)
             }
         }
     }
