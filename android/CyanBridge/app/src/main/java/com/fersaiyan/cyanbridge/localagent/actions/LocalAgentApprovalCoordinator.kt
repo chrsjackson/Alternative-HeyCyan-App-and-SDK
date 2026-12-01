@@ -2,7 +2,7 @@ package com.fersaiyan.cyanbridge.localagent.actions
 
 import android.content.Context
 import android.content.Intent
-import android.os.Build
+import android.util.Log
 import com.fersaiyan.cyanbridge.data.local.entity.PendingAction
 import com.fersaiyan.cyanbridge.localagent.LocalAgentActionParser
 import com.fersaiyan.cyanbridge.localagent.LocalAgentBackendExecutionResult
@@ -140,7 +140,12 @@ object LocalAgentApprovalCoordinator {
             putExtra(LocalAgentIntents.EXTRA_REJECTED, rejected)
             putExtra(LocalAgentIntents.EXTRA_PENDING_ACTION_ID, actionId)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
-        else context.startService(intent)
+        // A plain start, not startForegroundService: the resume only wakes an agent that is already
+        // running (and already foreground). When the agent has stopped, as after a voice timeout,
+        // the service would never call startForeground and Android would crash the app.
+        runCatching { context.startService(intent) }
+            .onFailure { Log.w(TAG, "Could not resume the Local Agent after approval", it) }
     }
+
+    private const val TAG = "LocalAgentApproval"
 }

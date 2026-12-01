@@ -199,6 +199,8 @@ class TaskerLocalAgentService : Service() {
                 if (resolvedId == approvalPendingActionId) {
                     approvalDeferred?.takeIf { !it.isCompleted }?.complete(!rejected)
                 }
+                // Started only to deliver this resume (the agent had already stopped): don't linger.
+                if (loopJob?.isActive != true) stopSelf(startId)
             }
             LocalAgentIntents.ACTION_DEMO -> startLoop("Open the notification shade, then return home.")
         }
