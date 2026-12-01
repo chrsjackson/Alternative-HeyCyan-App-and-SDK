@@ -140,7 +140,7 @@ object LocalAgentApprovalCoordinator {
             putExtra(LocalAgentIntents.EXTRA_REJECTED, rejected)
             putExtra(LocalAgentIntents.EXTRA_PENDING_ACTION_ID, actionId)
         }
-        // A plain start, not startForegroundService: the resume only wakes an agent that is already
+        // A plain start, not a foreground-service start: the resume only wakes an agent that is already
         // running (and already foreground). When the agent has stopped, as after a voice timeout,
         // the service would never call startForeground and Android would crash the app.
         runCatching { context.startService(intent) }
