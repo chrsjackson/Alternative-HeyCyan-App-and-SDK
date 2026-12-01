@@ -129,6 +129,7 @@ import com.fersaiyan.cyanbridge.ui.main.AgentControlsUiController
 import com.fersaiyan.cyanbridge.ui.main.AppDestinationNavigator
 import com.fersaiyan.cyanbridge.ui.main.AssistantSetupGate
 import com.fersaiyan.cyanbridge.ui.main.DashboardActionHost
+import com.fersaiyan.cyanbridge.ui.main.InternalIntentToken
 import com.fersaiyan.cyanbridge.ui.main.DashboardController
 import com.fersaiyan.cyanbridge.ui.main.DeviceConnectionCoordinator
 import com.fersaiyan.cyanbridge.ui.main.DeviceConnectionHost
@@ -921,6 +922,7 @@ class MainActivity : AppCompatActivity() {
         handleTaskerCommand(intent)
         maybeStartMetaImageQuestion(intent)
         maybeHandleDebugGlassesEvent(intent)
+        InternalIntentToken.consume(intent)
 
         // Posted: this runs while the glasses screen is being shown, so open the guide after that.
         window.decorView.post { BatteryOptimizationGuideDestination.launchIfNeeded(this) }
@@ -1210,6 +1212,7 @@ class MainActivity : AppCompatActivity() {
         handleTaskerCommand(intent)
         maybeStartMetaImageQuestion(intent)
         maybeHandleDebugGlassesEvent(intent)
+        InternalIntentToken.consume(intent)
     }
 
     private fun handleMetaRegistrationIntent(callbackIntent: Intent): Boolean {
@@ -1240,6 +1243,7 @@ class MainActivity : AppCompatActivity() {
     private fun maybeStartMetaImageQuestion(sourceIntent: Intent) {
         if (!sourceIntent.getBooleanExtra(EXTRA_START_META_IMAGE_QUESTION, false)) return
         sourceIntent.removeExtra(EXTRA_START_META_IMAGE_QUESTION)
+        if (!InternalIntentToken.isTrusted(sourceIntent)) return // takes a photo: only the app's own intents
         binding.root.post(::startImageQuestionFromUi)
     }
 

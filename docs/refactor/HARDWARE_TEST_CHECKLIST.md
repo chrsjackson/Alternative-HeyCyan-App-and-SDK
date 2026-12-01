@@ -684,7 +684,7 @@ Check the Activity stack with `adb shell dumpsys activity activities | grep -E "
    - The launcher icon, and a home-screen shortcut pinned before this build (it points at `.ui.WelcomeActivity`), open the app.
    - `adb shell am start -a android.intent.action.VIEW -d "fersaiyan://pro-sub/restore"` opens the Pro screen on top of the running app; Back returns to where you were.
    - A web checkout return (`https://cyanbridge.vercel.app/web-subscribe/callback`) opens Pro settings on success, else the Pro screen.
-   - Tasker: the HIL profiles (`tools/hil/sync_tasker_profiles.sh`, which opens `.hil.HilTaskerProfileImportActivity`) and the AutoDiary, Visual Diary, Local Agent and AI image broadcasts are unchanged and run without opening a screen. A Tasker command intent sent to MainActivity (`<package>.ACTION_TASKER_COMMAND`) still runs and shows the glasses screen.
+   - Tasker: the HIL profiles (`tools/hil/sync_tasker_profiles.sh`, which opens `.hil.HilTaskerProfileImportActivity`) and the AutoDiary, Visual Diary, Local Agent and AI image broadcasts are unchanged and run without opening a screen. A command intent sent to MainActivity (`<package>.ACTION_TASKER_COMMAND`) by another app, Tasker included, is now ignored; only the app's own intents (for example the auto audio capture sync) run.
    - CI HIL tests (`HilFixtureActivity`) and `GlassesQuestionFlowTest` (MainActivity) still pass.
 7. **Meta registration (see "Meta hybrid registration" above; repeat checks 1, 2 and 4).**
    - Registration now starts from MainActivity, which receives Meta AI's activity result. Expect `Captured isDevMode=…` and the `registrationPath` line as before.
