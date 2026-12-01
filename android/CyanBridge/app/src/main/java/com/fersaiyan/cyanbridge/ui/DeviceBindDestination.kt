@@ -35,6 +35,7 @@ import com.fersaiyan.cyanbridge.devices.eyevue.EyevueManager
 import com.fersaiyan.cyanbridge.devices.mentra.MentraLiveManager
 import com.fersaiyan.cyanbridge.devices.meizumyvu.MeizuMyvuManager
 import com.fersaiyan.cyanbridge.devices.memomind.MemoMindManager
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaDatBuild
 import com.fersaiyan.cyanbridge.devices.moyoung.MoyoungW620Manager
 import com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager
 import com.fersaiyan.cyanbridge.devices.ScannedDevice
@@ -145,6 +146,10 @@ class DeviceBindDestination : NavScreen() {
 
     /** Meta wearables are registered through DAT, never through the Oudmon Bluetooth connector. */
     private fun openMetaPairing() {
+        if (!MetaDatBuild.included) {
+            Toast.makeText(this, MetaDatBuild.NOT_INCLUDED_MESSAGE, Toast.LENGTH_LONG).show()
+            return
+        }
         stopScan()
         DeviceProfileStore.saveLastSelected(
             this,

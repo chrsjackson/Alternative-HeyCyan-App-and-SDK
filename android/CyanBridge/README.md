@@ -48,6 +48,25 @@ JAVA_HOME=/opt/android-studio/jbr ./gradlew testDebugUnitTest
 JAVA_HOME=/opt/android-studio/jbr ./gradlew connectedDebugAndroidTest
 ```
 
+### Building without the Meta Wearables SDK
+
+Meta Ray-Ban support uses Meta's Wearables DAT SDK, which is downloaded from GitHub Packages and
+needs a GitHub token with `read:packages` (`META_GITHUB_TOKEN`, `GITHUB_TOKEN`, or `github_token`
+in `local.properties`). With no token the app still builds: Gradle compiles the stubs in
+`app/src/metadatoff/java` instead of `app/src/metadat/java`, `BuildConfig.META_DAT_ENABLED` is
+false, and the Meta screens say Meta Ray-Ban support isn't included in this build. Tests that
+need the SDK live in `app/src/testMetaDat` and `app/src/androidTestMetaDat` and only run with a
+token.
+
+To force the no-Meta build when one of those variables is set in your shell:
+
+```bash
+env -u META_GITHUB_TOKEN -u GITHUB_TOKEN ./gradlew :app:assembleDebug :app:testDebugUnitTest
+```
+
+When you change `MetaRaybanManager`'s public members or nested types, or
+`MetaCameraPermissionContract`, change both source sets so either build still compiles.
+
 ### Fast local device builds
 
 Gradle enables parallel projects, a 24-worker limit, build/configuration caches,
