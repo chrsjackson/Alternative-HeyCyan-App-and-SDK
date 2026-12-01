@@ -22,7 +22,7 @@ object HeyCyanGateTrigger {
     @Volatile private var resultHandle: ExpressiveDialogs.Handle? = null
 
      
-    @Volatile private var syncRetry: (suspend () -> Unit)? = null
+    private val syncRetry = GatedRetrySlot()
 
     var enabled: Boolean
         get() = controller.enabled
@@ -30,11 +30,13 @@ object HeyCyanGateTrigger {
 
      
     fun registerGatedRetry(retry: suspend () -> Unit) {
-        syncRetry = retry
+        syncRetry.register(retry)
          
         controller.allowRetryAfterMissedPress()
     }
-    fun clearGatedRetry() { syncRetry = null }
+
+    /** Drops a registered retry; the media sync calls this when its session ends. */
+    fun clearGatedRetry() = syncRetry.clear()
 
      
 
@@ -74,14 +76,14 @@ object HeyCyanGateTrigger {
     fun onHeyCyanDisconnected() {
         controller.onConnectionReset()
         HeyCyanAuthRawChannel.setNakListener(null)
-        syncRetry = null
+        syncRetry.clear()
         dismissPrompt()
         activityRef = WeakReference(null)
     }
 
     private fun onGatedNak(cmdId: Int, scope: CoroutineScope) {
         val activity = activityRef.get()
-        val retry = syncRetry
+        val retry = syncRetry.claimable()
         scope.launch {
             controller.onGatedNak(
                 cmdId = cmdId,
