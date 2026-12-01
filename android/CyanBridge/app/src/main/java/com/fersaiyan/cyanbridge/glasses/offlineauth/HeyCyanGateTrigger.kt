@@ -21,8 +21,8 @@ object HeyCyanGateTrigger {
     @Volatile private var promptHandle: ExpressiveDialogs.Handle? = null
     @Volatile private var resultHandle: ExpressiveDialogs.Handle? = null
 
-    /** The current gated-command retry (set by the media sync coordinator while a sync is running). */
-    @Volatile private var syncRetry: (suspend () -> Unit)? = null
+    /** The current gated-command retry (set by a media sync while it runs); running it empties the slot. */
+    private val syncRetry = GatedRetrySlot()
 
     var enabled: Boolean
         get() = controller.enabled
@@ -30,11 +30,13 @@ object HeyCyanGateTrigger {
 
     /** Media sync registers the re-send of its gated command so a `03` NAK can retry it once. */
     fun registerGatedRetry(retry: suspend () -> Unit) {
-        syncRetry = retry
+        syncRetry.register(retry)
         // Starting a sync is a user action: after a missed press it may prompt again.
         controller.allowRetryAfterMissedPress()
     }
-    fun clearGatedRetry() { syncRetry = null }
+
+    /** Drops a registered retry; the media sync calls this when its session ends. */
+    fun clearGatedRetry() = syncRetry.clear()
 
     /**
      * Why a media sync cannot start on this connection, or null when it may try: the glasses already
@@ -99,14 +101,14 @@ object HeyCyanGateTrigger {
     fun onHeyCyanDisconnected() {
         controller.onConnectionReset()
         HeyCyanAuthRawChannel.setNakListener(null)
-        syncRetry = null
+        syncRetry.clear()
         dismissPrompt()
         activityRef = WeakReference(null)
     }
 
     private fun onGatedNak(cmdId: Int, scope: CoroutineScope) {
         val activity = activityRef.get()
-        val retry = syncRetry
+        val retry = syncRetry.claimable()
         scope.launch {
             controller.onGatedNak(
                 cmdId = cmdId,

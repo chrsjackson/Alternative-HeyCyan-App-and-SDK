@@ -2435,6 +2435,8 @@ internal class GlassesMediaSyncCoordinator(
         onTeardownComplete: (() -> Unit)? = null,
     ) {
         val teardownLease = host.mediaSessionLease
+        // The sync is over: a later gated NAK (e.g. the AI-photo shutter) must not resend 02 01 04.
+        com.fersaiyan.cyanbridge.glasses.offlineauth.HeyCyanGateTrigger.clearGatedRetry()
         if (sendExitTransfer) {
             downloadExitTransferRequested = true
         }

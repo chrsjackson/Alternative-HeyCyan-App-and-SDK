@@ -180,6 +180,8 @@ internal class HeyCyanHotspotSync(context: Context) {
             return accepted
         } finally {
             LargeDataHandler.getInstance().removeOutDeviceListener(NOTIFY_LISTENER_ID)
+            // The sync is over: a later gated NAK (e.g. the AI-photo shutter) must not resend transfer mode.
+            com.fersaiyan.cyanbridge.glasses.offlineauth.HeyCyanGateTrigger.clearGatedRetry()
             if (transferModeSent) exitTransferMode()
             link.close()
         }
