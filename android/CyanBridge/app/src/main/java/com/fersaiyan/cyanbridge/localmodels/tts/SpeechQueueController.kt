@@ -161,6 +161,9 @@ class SpeechQueueController(
                     if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                         Log.w(TAG, "TTS voice data missing for language $tag")
                     }
+                    if (item.sequence == 0) {
+                        Log.i("VoiceLanguage", "TTS stream tag=$tag result=$res voice=${ttsEngine.voiceDescription}")
+                    }
                 }
             }
 
