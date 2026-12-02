@@ -16,7 +16,18 @@ data class RtspMessage(val lines: List<String>, val body: ByteArray = byteArrayO
     fun bytes(): ByteArray = rtspAsciiBytes(lines.joinToString("\r\n") + "\r\n\r\n") + body
 }
 
-data class RtspTrack(val controlUrl: String, val rtpChannel: Int, val rtcpChannel: Int, val mediaType: String)
+/**
+ * [controlUrl] joins a relative control onto the base as a path segment, as Live555, FFmpeg and
+ * VLC do. [fallbackControlUrl] is the plain URI resolution (RFC 3986), set only when it differs:
+ * with a base like `rtsp://host/h264` (no trailing slash) the two give `/h264/track1` and `/track1`.
+ */
+data class RtspTrack(
+    val controlUrl: String,
+    val rtpChannel: Int,
+    val rtcpChannel: Int,
+    val mediaType: String,
+    val fallbackControlUrl: String? = null,
+)
 
 data class RtspDescription(
     val aggregateUrl: String,
@@ -60,6 +71,12 @@ data class RtspDescription(
         ): RtspDescription {
             val base = response.header("Content-Base") ?: response.header("Content-Location") ?: requestedUrl
             fun resolve(control: String) = if (control.startsWith("rtsp://")) control else resolveControl(base, control)
+            fun track(control: String, index: Int, type: String): RtspTrack {
+                if (control.startsWith("rtsp://")) return RtspTrack(control, index * 2, index * 2 + 1, type)
+                val joined = resolveControl(if (base.endsWith("/")) base else "$base/", control)
+                val plain = resolveControl(base, control)
+                return RtspTrack(joined, index * 2, index * 2 + 1, type, plain.takeIf { it != joined })
+            }
             val tracks = mutableListOf<RtspTrack>()
             var mediaIndex = -1
             var mediaType = ""
@@ -80,7 +97,7 @@ data class RtspDescription(
                                 "a=control:*"
                             } else {
                                 if (tracks.size != mediaIndex) throw RtspFormatException("Missing SDP track control")
-                                tracks.add(RtspTrack(resolve(control), mediaIndex * 2, mediaIndex * 2 + 1, mediaType))
+                                tracks.add(track(control, mediaIndex, mediaType))
                                 "a=control:track${mediaIndex + 1}"
                             }
                         }

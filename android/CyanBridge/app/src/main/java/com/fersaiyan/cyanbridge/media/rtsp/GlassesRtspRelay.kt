@@ -183,7 +183,7 @@ internal class GlassesRtspRelay(
             if (com.fersaiyan.cyanbridge.BuildConfig.DEBUG) {
                 log("DESCRIBE headers: ${describe.lines.drop(1).joinToString(" | ")}")
                 log("SDP: ${String(describe.body, Charsets.US_ASCII).replace("\r", "").replace("\n", " | ")}")
-                parsed.tracks.forEach { log("track ${it.mediaType} SETUP url=${it.controlUrl}") }
+                parsed.tracks.forEach { log("track ${it.mediaType} SETUP url=${it.controlUrl}" + (it.fallbackControlUrl?.let { u -> " (404 fallback $u)" } ?: "")) }
             }
             var session: String? = null
             val useUdp = preferUdp && !udpRefused
@@ -199,7 +199,7 @@ internal class GlassesRtspRelay(
                     val headers = mutableListOf("Transport: $requested")
                     session?.let { headers.add("Session: $it") }
                     val response = try {
-                        exchange(socket, "SETUP", track.controlUrl, headers)
+                        setupTrack(socket, track, headers)
                     } catch (error: IOException) {
                         if (sockets != null) {
                             udpRefused = true
@@ -331,6 +331,32 @@ internal class GlassesRtspRelay(
         url: String,
         headers: List<String> = emptyList(),
         interleaved: ((channel: Int, payload: ByteArray) -> Unit)? = null,
+    ): RtspMessage = send(socket, method, url, headers, interleaved).requireOk()
+
+    /**
+     * SETUP at the track URL joined under the stream path (Live555/FFmpeg/VLC style, `/h264/track1`); on a 4xx
+     * reply, once more at the plain URI resolution (`/track1`). Glasses servers differ: the EyeVue T series answers
+     * DESCRIBE at `/h264` but 404s every SETUP at `/track1`, while other servers may expect the plain form.
+     */
+    private fun setupTrack(socket: Socket, track: RtspTrack, headers: List<String>): RtspMessage {
+        val response = send(socket, "SETUP", track.controlUrl, headers)
+        val fallback = track.fallbackControlUrl
+        // Any 4xx (404 on the EyeVue T series; other servers may answer 400 or 454) means "not this URL".
+        val status = response.firstLine.split(' ').getOrNull(1)?.toIntOrNull()
+        if (response.isOk || fallback == null || status == null || status !in 400..499) {
+            return response.requireOk()
+        }
+        log("glasses SETUP ${track.controlUrl} refused ($status); trying $fallback")
+        return exchange(socket, "SETUP", fallback, headers)
+    }
+
+    /** Sends one request and returns the glasses' reply, whatever its status. */
+    private fun send(
+        socket: Socket,
+        method: String,
+        url: String,
+        headers: List<String> = emptyList(),
+        interleaved: ((channel: Int, payload: ByteArray) -> Unit)? = null,
     ): RtspMessage {
         sendUpstream(socket, request(method, url, headers))
         val input = socket.getInputStream()
@@ -346,7 +372,7 @@ internal class GlassesRtspRelay(
                 continue
             }
             log("glasses $method: ${response.firstLine}" + if (skipped > 0) " (after $skipped interleaved packet(s))" else "")
-            return response.requireOk()
+            return response
         }
     }
 

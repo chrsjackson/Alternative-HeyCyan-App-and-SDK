@@ -310,6 +310,25 @@ class GlassesRtspRelayTest {
     }
 
     @Test(timeout = 10_000)
+    fun trackControlsJoinABaseWithoutTrailingSlashAsAPathSegment() {
+        // EyeVue T-series: DESCRIBE rtsp://host/h264 with no Content-Base and a=control:track1.
+        FakeGlasses(sendContentBase = false, setupPathPrefix = "/h264/").use { glasses ->
+            val relay = GlassesRtspRelay("127.0.0.1", glasses.port, streamPath = "/h264", listenPort = 0)
+            val port = relay.start()
+            try {
+                TestViewer(port).use { viewer ->
+                    viewer.describe()
+                    viewer.setup(1, "RTP/AVP/TCP;unicast;interleaved=0-1")
+                }
+                assertEquals(
+                    listOf("SETUP rtsp://127.0.0.1:${glasses.port}/h264/track1 RTSP/1.0", "SETUP rtsp://127.0.0.1:${glasses.port}/h264/track2 RTSP/1.0"),
+                    glasses.requests.filter { it.firstLine.startsWith("SETUP ") }.map { it.firstLine },
+                )
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test(timeout = 10_000)
     fun videoOnlyNeverSetsUpTheGlassesAudioTrack() {
         FakeGlasses().use { glasses ->
             val relay = GlassesRtspRelay("127.0.0.1", glasses.port, listenPort = 0, videoOnly = true)
@@ -358,6 +377,29 @@ class GlassesRtspRelayTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun setupFallsBackToPlainUriResolutionAfterA404() {
+        FakeGlasses(sendContentBase = false, setupPathPrefix = "/track").use { glasses ->
+            val relay = GlassesRtspRelay("127.0.0.1", glasses.port, streamPath = "/h264", listenPort = 0)
+            val port = relay.start()
+            try {
+                TestViewer(port).use { viewer ->
+                    viewer.describe()
+                    viewer.setup(1, "RTP/AVP/TCP;unicast;interleaved=0-1")
+                }
+                assertEquals(
+                    listOf(
+                        "SETUP rtsp://127.0.0.1:${glasses.port}/h264/track1 RTSP/1.0",
+                        "SETUP rtsp://127.0.0.1:${glasses.port}/track1 RTSP/1.0",
+                        "SETUP rtsp://127.0.0.1:${glasses.port}/h264/track2 RTSP/1.0",
+                        "SETUP rtsp://127.0.0.1:${glasses.port}/track2 RTSP/1.0",
+                    ),
+                    glasses.requests.filter { it.firstLine.startsWith("SETUP ") }.map { it.firstLine },
+                )
+            } finally { relay.stop() }
+        }
+    }
+
     private class TestViewer(port: Int) : AutoCloseable {
         val socket = Socket("127.0.0.1", port).apply { soTimeout = 3_000 }
         private val url = "rtsp://127.0.0.1:$port/live/"
@@ -387,6 +429,9 @@ class GlassesRtspRelayTest {
         private val emitOnPlay: Boolean = false,
         private val heycyan: Boolean = false,
         private val mediaBeforePlayReply: Boolean = false,
+        private val sendContentBase: Boolean = true,
+        /** When set, SETUP answers 404 unless its URL path starts with this. */
+        private val setupPathPrefix: String? = null,
     ) : AutoCloseable {
         private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val port = server.localPort
@@ -406,19 +451,25 @@ class GlassesRtspRelayTest {
                     val method = request.firstLine.substringBefore(' ')
                     var headers = listOf("CSeq: ${request.header("CSeq")}")
                     var body = byteArrayOf()
+                    var status = "RTSP/1.0 200 OK"
                     when (method) {
                         "OPTIONS" -> headers += "Public: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER"
                         "DESCRIBE" -> {
                             describeReceived.countDown()
                             if (blockDescribe) continue
-                            headers += listOf("Content-Base: rtsp://127.0.0.1:$port/${if (heycyan) "ch0" else "00000005"}/", "Content-Type: application/sdp")
+                            if (sendContentBase) headers += "Content-Base: rtsp://127.0.0.1:$port/${if (heycyan) "ch0" else "00000005"}/"
+                            headers += "Content-Type: application/sdp"
                             body = (if (heycyan) SDP.replace("MPEG4-GENERIC/16000", "MPEG4-GENERIC/8000") else SDP).toByteArray()
                         }
-                        "SETUP" -> headers += listOf("Session: glasses;timeout=60", "Transport: ${request.header("Transport")}")
+                        "SETUP" -> {
+                            val path = request.firstLine.split(' ')[1].removePrefix("rtsp://127.0.0.1:$port")
+                            if (setupPathPrefix != null && !path.startsWith(setupPathPrefix)) status = "RTSP/1.0 404 Not Found"
+                            else headers += listOf("Session: glasses;timeout=60", "Transport: ${request.header("Transport")}")
+                        }
                         "PLAY", "GET_PARAMETER" -> headers += "Session: glasses"
                     }
                     if (method == "PLAY" && mediaBeforePlayReply) { emit(1, RTCP_SR); emit(0, FIRST_FRAME) }
-                    val response = RtspMessage(listOf("RTSP/1.0 200 OK") + headers + "Content-Length: ${body.size}", body)
+                    val response = RtspMessage(listOf(status) + headers + "Content-Length: ${body.size}", body)
                     synchronized(outputLock) { socket.getOutputStream().apply { write(response.bytes()); flush() } }
                     if (method == "PLAY" && emitOnPlay) emit(0, FIRST_FRAME)
                 }
