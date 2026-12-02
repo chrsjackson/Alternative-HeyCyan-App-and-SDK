@@ -25,6 +25,9 @@ interface TtsProgressObserver {
 /** The [TextToSpeech] calls [TtsSpeaker] makes; replaced by a fake in tests. */
 interface TtsEngine {
     fun setLanguage(locale: Locale): Int
+
+    /** The voice the engine speaks with now ("name locale"), for the language logs; null when unknown. */
+    val voiceDescription: String? get() = null
     fun setSpeechRate(rate: Float)
     fun setAudioAttributes(attributes: AudioAttributes): Int
     fun speak(text: String, queueMode: Int, params: Bundle?, utteranceId: String): Int
@@ -60,6 +63,8 @@ class AndroidTtsEngine(context: Context, callbacks: TtsEngineCallbacks) : TtsEng
     }
 
     override fun setLanguage(locale: Locale): Int = tts.setLanguage(locale)
+    override val voiceDescription: String?
+        get() = runCatching { tts.voice?.let { "${it.name} ${it.locale.toLanguageTag()}" } }.getOrNull()
     override fun setSpeechRate(rate: Float) {
         tts.setSpeechRate(rate)
     }
@@ -149,6 +154,9 @@ class TtsSpeaker(
     }
 
     fun setLanguage(locale: Locale): Int = runCatching { engine.setLanguage(locale) }.getOrDefault(TextToSpeech.ERROR)
+
+    /** The engine's current voice ("name locale"), for the language logs. */
+    val voiceDescription: String? get() = runCatching { engine.voiceDescription }.getOrNull()
 
     fun setSpeechRate(rate: Float) {
         runCatching { engine.setSpeechRate(rate) }

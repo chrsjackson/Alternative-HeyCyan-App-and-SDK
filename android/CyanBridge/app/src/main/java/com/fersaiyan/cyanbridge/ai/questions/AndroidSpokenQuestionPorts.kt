@@ -307,8 +307,11 @@ internal class AndroidSpokenQuestionPorts(
 
     override fun englishSpeaker(): Boolean = languageTag().startsWith("en", ignoreCase = true)
 
+    /** Answers are spoken in the app language; a reply in another one is asked for again (SpokenQuestionFlow). */
+    override fun replyLanguageTag(): String = languageTag()
+
     override fun webResultsInstruction(answer: String?, snippets: List<String>, infoBox: String?): String =
-        ImageQuestionDefaults.webResultsInstruction(answer, snippets, infoBox)
+        ImageQuestionDefaults.webResultsInstruction(answer, snippets, infoBox, languageTag())
 
     override fun webSearchEmpty(): String = ImageQuestionDefaults.webSearchEmptyCueForLanguage(languageTag())
 

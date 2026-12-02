@@ -24,6 +24,7 @@ class SpokenQuestionFlowTest {
         var photo: String? = "photo.jpg"
         var phoneAgent = true
         var streams = false
+        var replyLanguage: String? = null
 
         val microphone = object : SpokenQuestionMicrophone {
             override suspend fun recordQuestion(onsetTimeoutMs: Long) =
@@ -80,6 +81,7 @@ class SpokenQuestionFlowTest {
                 override fun cancel() { log += "stream cancelled" }
             }
             override fun englishSpeaker() = false
+            override fun replyLanguageTag(): String? = replyLanguage
             override fun webResultsInstruction(answer: String?, snippets: List<String>, infoBox: String?) = "web:$answer/$snippets/$infoBox"
             override fun webSearchEmpty() = "nothing found"
             override fun webSearchFailed(offline: Boolean) = "search failed offline=$offline"
@@ -286,6 +288,68 @@ class SpokenQuestionFlowTest {
         }
         with(search) { flow().runWithPhoto("q1.wav", CompletableDeferred("p.jpg")) }
         assertTrue("answer recording [p.jpg] web:null/[Route 24]/null" in search.log)
+    }
+
+    @Test
+    fun aSpanishAnswerIsAskedForAgainInTheAppLanguageInTheConversation() = runTest {
+        val fakes = Fakes(keepsConversation = true).apply {
+            replyLanguage = "en-US"
+            heard += question("q1.wav")
+            decisions += "[answer] Hoy es viernes y el clima está muy soleado."
+        }
+        with(fakes) { flow().run() }
+
+        assertEquals(
+            listOf("decide q1.wav continue=false note=null",
+                "answer in session '${ReplyLanguage.correctionNote("en-US")}' [] null", "speak In session.", "delete q1.wav"),
+            fakes.log,
+        )
+        assertTrue(fakes.events.any { it == "reply_language" to "app=en-US first=es corrected=true final=null" })
+    }
+
+    @Test
+    fun withoutAConversationTheRecordingIsAnsweredAgainWithTheLanguageNote() = runTest {
+        val fakes = Fakes(keepsConversation = false).apply {
+            replyLanguage = "en"
+            heard += question("q1.wav")
+            decisions += "[answer] C'est une belle journée et il fait très beau dans la ville."
+        }
+        with(fakes) { flow().run() }
+
+        assertTrue("answer recording [] ${ReplyLanguage.strictNote("en")}" in fakes.log, fakes.log.toString())
+        assertTrue(fakes.log.any { it.startsWith("speak From the recording") }, fakes.log.toString())
+        assertTrue(fakes.log.none { it.startsWith("speak C'est") })
+    }
+
+    @Test
+    fun aStreamedAnswerInAnotherLanguageIsNotStreamed() = runTest {
+        val fakes = Fakes(keepsConversation = true).apply {
+            replyLanguage = "en"
+            streams = true
+            heard += question("q1.wav")
+            decisions += "[answer] Hoy es viernes y el clima está muy soleado en la ciudad."
+        }
+        with(fakes) { flow().run() }
+
+        assertTrue(fakes.log.none { it.startsWith("streamed") }, fakes.log.toString())
+        assertTrue("speak In session." in fakes.log)
+    }
+
+    @Test
+    fun anEnglishAnswerStreamsAsBeforeWhenChecked() = runTest {
+        val fakes = Fakes(keepsConversation = true).apply {
+            replyLanguage = "en"
+            streams = true
+            heard += question("q1.wav")
+            decisions += "[answer] It is Friday and the weather is sunny in the city."
+        }
+        with(fakes) { flow().run() }
+
+        assertTrue(
+            "streamed true It is Friday and the weather is sunny in the city. = It is Friday and the weather is sunny in the city." in fakes.log,
+            fakes.log.toString(),
+        )
+        assertTrue(fakes.log.none { it.startsWith("answer in session") })
     }
 
     private companion object {

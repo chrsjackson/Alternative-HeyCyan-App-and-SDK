@@ -66,7 +66,10 @@ class OfflineQuestionTranscriber(private val context: Context) {
             // Do not let a provider that omits support callbacks block audio fallback.
             val installed = kotlinx.coroutines.withTimeoutOrNull(3_000) { support.await() }
                 ?.installedOnDeviceLanguages ?: return@withContext null
-            val locale = selectInstalledLocale(languageTag, installed) ?: return@withContext null
+            val locale = selectInstalledLocale(languageTag, installed)
+            // Per-question language trail (with VoiceLanguage and the TTS line): which language speech-to-text used.
+            Log.i("VoiceLanguage", "STT requested=$languageTag locale=$locale installed=${installed.size}")
+            if (locale == null) return@withContext null
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
             val result = CompletableDeferred<String?>()
             val segments = mutableListOf<String>()
