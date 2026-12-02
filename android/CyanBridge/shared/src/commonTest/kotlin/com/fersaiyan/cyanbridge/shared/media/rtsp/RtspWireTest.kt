@@ -56,6 +56,18 @@ class RtspWireTest {
     }
 
     @Test
+    fun relativeTrackControlJoinsABaseWithoutTrailingSlashAsAPathSegment() {
+        val parsed = RtspDescription.parse(
+            RtspMessage(listOf("RTSP/1.0 200 OK"), sdp.encodeToByteArray()),
+            "rtsp://192.168.169.1/h264",
+            ::join,
+        )
+        assertEquals("rtsp://192.168.169.1/h264/trackID=1", parsed.tracks[0].controlUrl)
+        assertEquals("rtsp://192.168.169.1/trackID=1", parsed.tracks[0].fallbackControlUrl)
+        assertEquals(null, parsed.tracks[1].fallbackControlUrl) // Absolute controls are used as given.
+    }
+
+    @Test
     fun missingTrackControlsAreRejected() {
         val noControl = sdp.replace("a=control:trackID=1\r\n", "")
         assertFailsWith<RtspFormatException> {

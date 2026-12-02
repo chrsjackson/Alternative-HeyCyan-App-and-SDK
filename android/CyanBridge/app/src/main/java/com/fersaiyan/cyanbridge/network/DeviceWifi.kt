@@ -18,6 +18,18 @@ import androidx.core.location.LocationManagerCompat
  */
 object DeviceWifi {
     const val NO_WIFI_MESSAGE = "This device has no Wi-Fi, which glasses media sync and live preview need."
+    const val WIFI_OFF_MESSAGE =
+        "Your phone's Wi-Fi is off. Turn it on and try again: the glasses send live video and media over Wi-Fi."
+
+    /**
+     * Why a Wi-Fi link to the glasses cannot start, or null when it can. With Wi-Fi off, Android
+     * rejects the glasses' network request at once ("Request with wifi network specifier when wifi
+     * is off"), which only surfaced as "Eyevue AP network unavailable".
+     */
+    fun unavailableMessage(context: Context): String? {
+        val wifi = wifiManager(context) ?: return NO_WIFI_MESSAGE
+        return if (wifi.isWifiEnabled) null else WIFI_OFF_MESSAGE
+    }
 
     fun wifiManager(context: Context): WifiManager? =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager

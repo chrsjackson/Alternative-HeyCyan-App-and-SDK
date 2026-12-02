@@ -367,10 +367,12 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
     /** Tells HeyCyan glasses to stop their own AI audio before the app answers. */
     fun stopGlassesAiAudio(source: String) {
-        if (DeviceProfileStore.selectedClass(appContext) == DeviceClass.META_RAYBAN) {
-            // Meta audio is managed by DAT/Android audio routing; never send Oudmon
-            // command bytes to a Meta wearable.
-            Log.d("AIHijack", "Skipping HeyCyan AI-audio stop for Meta ($source)")
+        val selected = DeviceProfileStore.selectedClass(appContext)
+        if (!GlassesAiAudioStopPolicy.sendsHeyCyanStop(selected)) {
+            // 02 01 0b is a HeyCyan (Oudmon SDK) command. Other glasses never answer it, so its
+            // permit would block live preview and media sync ("Waiting for the current glasses
+            // command to finish.") and is never cleared by a disconnect of those glasses.
+            Log.d("AIHijack", "Skipping HeyCyan AI-audio stop for $selected ($source)")
             return
         }
         if (guard.isGlassesCommandBlocked(source)) return
@@ -478,4 +480,13 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
         private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
+}
+
+/**
+ * Which glasses get the HeyCyan "stop AI audio" command (02 01 0b) before an answer: HeyCyan, and
+ * an unknown selection (older HeyCyan installs may have no stored class).
+ */
+internal object GlassesAiAudioStopPolicy {
+    fun sendsHeyCyanStop(selected: DeviceClass): Boolean =
+        selected == DeviceClass.HEY_CYAN || selected == DeviceClass.UNKNOWN
 }
