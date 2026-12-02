@@ -131,18 +131,31 @@ object ImageQuestionDefaults {
         "Answer only in ${languageLabel(languageTag)} ($languageTag)."
 
     /**
+     * The reply language of a spoken question: always the app language, unless the user asks for another one in so
+     * many words. Following the language the model guessed from the audio made it answer in Spanish now and then.
+     */
+    fun replyLanguageInstruction(languageTag: String): String {
+        val language = languageLabel(languageTag)
+        return "Always reply in $language, even if the recording sounds like another language; use another language " +
+            "only when they ask you to."
+    }
+
+    /**
      * System instruction for a spoken question sent to the model as bare audio (optionally after the
      * glasses photo), with no text in the user turn. Instruction text after the audio ("answer the
      * question in the attached audio") made Gemma 4 E2B reply that no audio was attached; this layout
      * removed those refusals and the question rewrite on the Fold6 (QuestionPromptProbeTest, variant g).
      * [allowQuestionEcho] drops the "never repeat their words" rule for turns that must write the
      * question down (the decide-once routing turn).
+     *
+     * The reply language is the app language ([replyLanguageInstruction]), not the language the model thinks it
+     * heard: on short or noisy glasses recordings the model sometimes took English for Spanish and answered in it.
      */
     fun spokenQuestionInstruction(languageTag: String, allowQuestionEcho: Boolean = false): String = buildString {
         append("You are the voice assistant in the user's smart glasses. The user talks to you out loud: their message ")
         append("is a recording of their voice, sometimes together with a photo from the glasses camera of what they are ")
-        append("looking at. Reply directly to what they said, in the language they spoke (if unsure, in ")
-        append("${languageLabel(languageTag)}). ")
+        append("looking at. Reply directly to what they said. ")
+        append(replyLanguageInstruction(languageTag)).append(' ')
         if (!allowQuestionEcho) append("Never repeat, quote or transcribe their words. ")
         append("Use the photo only when their words refer to something they see.")
     }
@@ -239,10 +252,15 @@ object ImageQuestionDefaults {
     }
 
     /** Answer-turn note carrying what a web search found (an AI summary and/or result snippets). */
-    fun webResultsInstruction(answer: String?, snippets: List<String>, infoBox: String? = null): String = buildString {
+    fun webResultsInstruction(
+        answer: String?,
+        snippets: List<String>,
+        infoBox: String? = null,
+        languageTag: String = "en",
+    ): String = buildString {
         append("A web search for their question found the following. Using the current local time you were given to pick ")
         append("what is next or latest, answer their question from it in one or two ")
-        append("short sentences, in the language they spoke. If it doesn't contain the answer, say you couldn't find ")
+        append("short sentences, in ${languageLabel(languageTag)}. If it doesn't contain the answer, say you couldn't find ")
         append("it; never offer to look it up. Keep numbers and units as written; a temperature written without a unit is ")
         append("just \"degrees\".\n")
         answer?.let { append("Search summary: ").append(it).append('\n') }

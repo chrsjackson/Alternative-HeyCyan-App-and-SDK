@@ -175,8 +175,9 @@ CLOCK = "Current local time: Saturday 2026-10-24 14:05 (America/Sao_Paulo), devi
 APP_GLASSES = (
     "You are the voice assistant in the user's smart glasses. The user talks to you out loud: their message is a "
     "recording of their voice, sometimes together with a photo from the glasses camera of what they are looking at. "
-    "Reply directly to what they said, in the language they spoke (if unsure, in English). Never repeat, quote or "
-    "transcribe their words. Use the photo only when their words refer to something they see."
+    "Reply directly to what they said. Always reply in English, even if the recording sounds like another language; "
+    "use another language only when they ask you to. Never repeat, quote or transcribe their words. Use the photo "
+    "only when their words refer to something they see."
 )
 ROUTES_APP = ROUTES_V5A.replace("the current time below", "the current local time you were given")
 assert ROUTES_APP != ROUTES_V5A
