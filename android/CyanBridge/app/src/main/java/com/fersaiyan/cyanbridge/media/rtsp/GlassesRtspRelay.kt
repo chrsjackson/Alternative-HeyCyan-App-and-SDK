@@ -151,13 +151,15 @@ internal class GlassesRtspRelay(
             val options = exchange(socket, "OPTIONS", upstreamUrl)
             val describe = exchange(socket, "DESCRIBE", upstreamUrl, listOf("Accept: application/sdp"))
             // exchange already read the body. Never read it a second time.
+            log("glasses Content-Base: ${describe.header("Content-Base") ?: describe.header("Content-Location") ?: "(none)"}")
+            log("glasses SDP: ${String(describe.body, Charsets.US_ASCII).trim().replace("\r\n", " | ").replace("\n", " | ")}")
             val parsed = RtspDescription.from(describe, upstreamUrl)
             log("SDP received ${describe.body.size} bytes, ${parsed.tracks.size} tracks")
             var session: String? = null
             parsed.tracks.forEach { track ->
                 val headers = mutableListOf("Transport: RTP/AVP/TCP;unicast;interleaved=${track.rtpChannel}-${track.rtcpChannel}")
                 session?.let { headers.add("Session: $it") }
-                val response = exchange(socket, "SETUP", track.controlUrl, headers)
+                val response = setupTrack(socket, track, headers)
                 session = response.header("Session")?.substringBefore(';') ?: session
                 val transport = response.header("Transport").orEmpty()
                 if (!transport.contains("interleaved=${track.rtpChannel}-${track.rtcpChannel}")) {
@@ -232,11 +234,27 @@ internal class GlassesRtspRelay(
         socket.getOutputStream().apply { write(message.bytes()); flush() }
     }
 
-    private fun exchange(socket: Socket, method: String, url: String, headers: List<String> = emptyList()): RtspMessage {
+    private fun exchange(socket: Socket, method: String, url: String, headers: List<String> = emptyList()): RtspMessage =
+        send(socket, method, url, headers).requireOk()
+
+    private fun send(socket: Socket, method: String, url: String, headers: List<String>): RtspMessage {
         sendUpstream(socket, request(method, url, headers))
         val response = readRtspMessage(socket.getInputStream()) ?: throw IOException("Glasses disconnected")
-        log("glasses $method: ${response.firstLine}")
-        return response.requireOk()
+        log("glasses $method $url: ${response.firstLine}")
+        return response
+    }
+
+    /**
+     * SETUP at the Live555-style track URL; on 404, once more at the plain URI resolution. Servers
+     * differ on how `a=control:track1` joins a base without a trailing slash.
+     */
+    private fun setupTrack(socket: Socket, track: RtspTrack, headers: List<String>): RtspMessage {
+        val response = send(socket, "SETUP", track.controlUrl, headers)
+        val fallback = track.fallbackControlUrl
+        if (response.isOk || fallback == null || response.firstLine.split(' ').getOrNull(1) != "404") {
+            return response.requireOk()
+        }
+        return exchange(socket, "SETUP", fallback, headers)
     }
 
     private fun pumpUpstream(socket: Socket, input: java.io.InputStream, videoChannel: Int?) {
