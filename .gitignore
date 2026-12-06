@@ -82,6 +82,7 @@ tools/
 # control. Other local tooling remains ignored.
 !tools/
 tools/*
+!tools/jieli-fw/
 !tools/hil/
 tools/hil/*
 !tools/hil/build_debug_fast.sh
