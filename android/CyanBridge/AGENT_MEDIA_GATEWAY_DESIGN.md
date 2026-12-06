@@ -1,6 +1,6 @@
-# Agent Media Gateway: giving your own phone agents glasses photos and live video
+# Agent Media Link: giving your agents glasses photos and live video
 
-Status: design only, nothing implemented. Written Dec 6, 2026 against `main` at `b655f5d`.
+Status: design only, nothing implemented. Written Dec 6, 2026 against `main` at `b655f5d`, revised the same day after Chris said OpenClaw runs on a gateway on a computer and named Muse by Meta.
 
 ## 1. How the agent integration works today
 
@@ -21,7 +21,7 @@ There are two separate "agent" paths in CyanBridge, and neither one hands media 
 5. **Known bugs on this path** (from the Dec 1 audit; fixes are in draft PR #1, not merged): resuming after an approval can crash the foreground service, voice approval acts on the oldest pending request, timed-out approvals stay pending.
 6. **The live relay is open to every app** while preview runs, and `MainActivity` accepts `tasker_command` extras such as `video_start`/`record_start` from any app (PR #1 closes the second one).
 
-## 3. Where the media comes from (what a gateway would reuse)
+## 3. Where the media comes from (what the link would reuse)
 
 | Need | Existing code |
 |---|---|
@@ -35,111 +35,113 @@ There are two separate "agent" paths in CyanBridge, and neither one hands media 
 
 CyanBridge binds only its own process to the glasses' Wi-Fi (`bindProcessToNetwork`), so other apps keep their normal internet route while live video runs. Loopback (`127.0.0.1`) is reachable by every app on the phone.
 
+`InternetRoute` (`network/InternetRoute.kt`) already opens sockets on the phone's internet network while that binding is in place, so CyanBridge itself can still reach the internet, or a tailnet, during live video. StudioBridge (`studiobridge/StudioBridgeClient.kt`) already keeps an outbound WebSocket to a desktop over Tailscale.
+
 ## 4. Options
 
-### A. Localhost gateway: HTTP + WebSocket, plus the existing RTSP (recommended)
+Your agents are OpenClaw (on a gateway on a computer), ChatGPT, Grok, Gemini, Claude Duet and Muse by Meta. Only OpenClaw is software you control, so it is the one a real media link can serve. Section 6 covers the others.
 
-CyanBridge runs a small server on `127.0.0.1` that paired agents call with a token.
+### A. Outbound agent link from the phone to OpenClaw over Tailscale (recommended)
 
-- Works with anything that can make an HTTP request: Termux (Python, Node, curl, ffmpeg), OpenClaw and similar agents, or a native app.
-- Real bytes, no UI scraping, no broadcast size limit, no Tasker.
-- Push events (glasses button pressed, photo synced, live started) over a WebSocket, so an agent can react to the glasses.
-- Cost: one more foreground service and a small server dependency; needs careful auth because every app and the browser can reach loopback.
+CyanBridge dials out a WebSocket to an OpenClaw plugin on the computer, over the tailnet. The plugin turns that link into OpenClaw tools and events.
 
-### B. Android IPC: ContentProvider + bound service with a custom permission
+- Nothing on the phone listens on any network, so no other app or device can reach the glasses camera through it.
+- Works at home and away (Tailscale handles NAT and cellular), and reuses the pattern StudioBridge already runs.
+- Frames and photos travel as binary WebSocket messages; button presses arrive as events the moment they happen.
+- Cost: a plugin to write on the OpenClaw side, Tailscale on both devices.
 
-- Good for native Android agent apps: photos via `content://` URIs with per-call grants, commands via a bound service guarded by a `signature` or user-granted `dangerous` permission.
-- Poor fit for live video (pipes over `ParcelFileDescriptor` are awkward) and for Termux or script agents, which cannot easily receive intents or bind services.
+### B. Phone listens on its tailnet address; OpenClaw pulls
 
-### C. Keep Tasker in the middle, but harden it
+A small HTTP server plus the RTSP relay listen on the phone's `100.x` tailnet address, and OpenClaw calls them.
 
-- Add a version handshake for the Local Agent project, pass file URIs instead of base64, raise timeouts.
-- Smallest change, but keeps every fragility in section 2 and still has no live video path.
+- Simplest for full-rate video: `ffmpeg` on the computer can pull `rtsp://<phone-tailnet-ip>:8554/live/<token>/` directly.
+- The phone needs an open port (tailnet only), and whether an inbound socket answers correctly while the process is bound to the glasses' Wi-Fi is unverified on Android; it needs a device test.
 
-### D. MCP server
+### C. Loopback-only gateway on the phone
 
-Not a separate transport: an MCP endpoint (`/mcp`, streamable HTTP) on top of option A, exposing the same operations as tools for agents that speak MCP.
+The first draft of this design: an HTTP/WebSocket API on `127.0.0.1`. It only helps agents that run on the phone (Termux scripts), which none of yours do today. Worth keeping as a later add-on, not the first step.
 
-## 5. Recommended design: option A, then MCP on top
+### D. Keep Tasker in the middle, but harden it
 
-### 5.1 API (all on `127.0.0.1:8790`, port configurable)
+Version handshake for the Local Agent project, file URIs instead of base64, longer timeouts. Smallest change, keeps every fragility in section 2, and has no live video path.
 
-| Method and path | Scope | What it does |
-|---|---|---|
-| `GET /v1/status` | any | Glasses model, connected, battery, live on/off, granted scopes |
-| `POST /v1/photo?quality=high` | `photo.capture` | Takes a photo now, returns `image/jpeg` |
-| `GET /v1/photos?since=<ms>&limit=20` | `photos.read` | Recent synced photos/videos (id, time, type, size) |
-| `GET /v1/photos/{id}` | `photos.read` | The file bytes |
-| `POST /v1/live/start`, `POST /v1/live/stop` | `live.control` | Starts or stops glasses live mode |
-| `GET /v1/live/frame?w=640` | `live.view` | Latest decoded frame as JPEG |
-| `GET /v1/live/mjpeg?fps=2&w=640` | `live.view` | MJPEG stream, easy for Python/OpenCV/ffmpeg |
-| `GET /v1/live/rtsp` | `live.view` | Returns `rtsp://127.0.0.1:8554/live/<token>/` for full-rate video |
-| `WS /v1/events` | `events` | `button_photo` (with photo id), `photo_synced`, `live_started`, `live_stopped`, `glasses_disconnected` |
-| `POST /mcp` (phase 3) | per tool | MCP tools: `take_photo`, `list_recent_media`, `get_live_frame`, `start_live`, `stop_live` |
+## 5. Recommended design: option A
 
-Example from Termux:
+### 5.1 Shape
 
-```sh
-curl -sf -H "Authorization: Bearer $CB_TOKEN" -X POST http://127.0.0.1:8790/v1/photo -o now.jpg
-ffmpeg -rtsp_transport tcp -i "$(curl -sf -H "Authorization: Bearer $CB_TOKEN" http://127.0.0.1:8790/v1/live/rtsp)" -vf fps=1 frame_%04d.jpg
+```
+Glasses --BLE/Wi-Fi--> CyanBridge (phone) ==wss over tailnet==> OpenClaw plugin (computer) --> OpenClaw tools/events
 ```
 
-### 5.2 Security (gating camera access)
+- **Who dials:** the phone. `AgentLinkClient` connects to `ws://<computer>.<tailnet>.ts.net:<port>/cyanbridge` using `InternetRoute.socketFactory` and `InternetRoute.dns`, so it keeps working while CyanBridge is bound to the glasses' hotspot. Reconnects with backoff, like `StudioBridgeClient`.
+- **Messages:** JSON-RPC-style requests from the plugin (`take_photo`, `list_recent_media`, `get_media`, `live_start`, `live_stop`, `frames_subscribe {fps, width}`, `frames_unsubscribe`, `status`), replies from the phone, and phone-initiated events (`button_photo`, `photo_synced`, `live_started`, `live_stopped`, `glasses_disconnected`). Images go as binary messages with a small header (request id, media type, timestamp).
+- **OpenClaw side:** a TypeScript plugin, like graph-dispatch, that listens on the computer's tailnet address only and exposes the requests above as agent tools, plus the events as triggers. Check OpenClaw's current plugin API for how a plugin registers tools and a long-lived listener; that part is not designed here.
 
-- **Off by default.** A toggle under Native Plugins, "Agent access".
-- **Paired agents, not one shared key.** "Add agent" creates a named client with a random 32-byte token and chosen scopes; tokens live in `EncryptedSharedPreferences` (and are added to the backup exclusions), compared in constant time, revocable one by one.
-- **Loopback only.** Bind `127.0.0.1`, never `0.0.0.0`.
-- **Browser defense.** Reject any request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` (stops DNS rebinding) and any request carrying an `Origin` header; send no CORS headers. A web page in Chrome then cannot use the gateway even if it guessed a token.
-- **Visible use.** While any agent is capturing or viewing live, the foreground notification says which agent and has a Stop button. Optional per-agent "ask me each time" for `photo.capture`.
-- **Rate limits.** For example 1 photo per 2 s and at most 5 fps of MJPEG per client.
-- **RTSP relay gets a token too.** `GlassesRtspRelay` serves only `/live/<token>/` once the gateway is on; the in-app preview uses its own internal token.
-- **Close the other camera doors first.** Merge PR #1 (external `tasker_command` ignored) and give the AutoDiary/VisualDiary Tasker receivers the same callback-token check `TaskerAgentBridge` already uses.
+### 5.2 Live video across the hop
 
-### 5.3 Code changes
+Vision models take images, not video streams, so the default is sampled frames.
 
-New package `app/src/main/java/com/fersaiyan/cyanbridge/agentgateway/`:
+- **Frames (default):** the phone decodes the relay with the existing headless `EyevueVideoFrameOutput`, keeps the latest frame, and sends JPEGs at the rate the plugin asks for (for example 1 fps at 640 px wide, roughly tens of KB per frame). Cheap over cellular, and each frame is ready to hand to a model.
+- **Full video (optional, later):** forward the relay's RTP packets over the same WebSocket and have the plugin re-serve them as RTSP on the computer, so `ffmpeg` or a recorder there sees normal RTSP. No re-encoding on the phone. Bitrate is whatever the glasses send (not measured yet). Option B is the shortcut if a device test shows inbound tailnet sockets work during live mode.
+- **Latency:** a direct tailnet path on the same Wi-Fi adds little; over cellular, or through a Tailscale relay server, expect more. Measure before promising "live".
+- **Battery:** live mode already holds a Wi-Fi lock and wake lock in `EyevueLiveForegroundService`; decoding frames adds CPU. Frames stop when the plugin unsubscribes, and live mode stops when nobody is watching unless you started it yourself.
 
-- `AgentGatewayService.kt`: foreground service (`connectedDevice`) that owns the server, notification and wake/Wi-Fi locks; started by the toggle.
-- `AgentGatewayServer.kt`: routes in 5.1. Use Ktor server CIO (coroutines, WebSocket built in; new dependency `io.ktor:ktor-server-cio` and `ktor-server-websockets`). Hand-rolling HTTP and WebSocket like the RTSP relay is possible but not worth it.
-- `AgentGatewayAuth.kt`: clients, scopes, token checks, Host/Origin checks, rate limits.
-- `AgentMediaSource.kt`: adapters over existing code. Photo: `GlassesAiPhotoCapture.capture`. Recent media: MediaStore query on `SyncedMediaFolder.relativePath`. Live: start via `EyevueGlassesLiveConnection` (or the existing live manager), then a headless libVLC player on the relay URL feeding `EyevueVideoFrameOutput` into a latest-frame buffer that is JPEG-encoded on request. The relay already supports several viewers, so the in-app preview and agents can watch at once.
-- `AgentGatewayEvents.kt`: a `SharedFlow` fed from the hardware photo path (`ManualGlassesPhoto` acquisition), `GlassesMediaSyncCoordinator` completion and live start/stop.
+### 5.3 Security (gating camera access)
 
-Shared module `shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/agentgateway/`:
+- **Off by default.** A toggle under Native Plugins, "Agent link".
+- **Tailnet only, never public.** The plugin binds to the computer's tailnet address; a Tailscale ACL can limit that port to the phone. Tailscale's WireGuard tunnel encrypts the traffic.
+- **Pairing both ways.** The plugin prints a one-time pairing code; you enter or scan it in CyanBridge, which stores the computer's tailnet name and a random 32-byte token in `EncryptedSharedPreferences` (and adds it to the backup exclusions). Each side proves the token on connect, so another tailnet device cannot pose as either end. Revoke from the phone at any time.
+- **The phone decides.** Scopes (`photo.capture`, `media.read`, `live.view`, `live.control`, `events`) are enforced in CyanBridge, not in the plugin. Optional "ask me each time" for photos and for starting live mode.
+- **Visible use.** While the link is capturing or streaming, the foreground notification says so and has a Stop button.
+- **Rate limits.** For example one photo per 2 s and at most 5 fps of frames.
+- **Close the other camera doors.** Merge PR #1 (external `tasker_command` ignored), give the AutoDiary/VisualDiary Tasker receivers the callback-token check `TaskerAgentBridge` already uses, and put a token on the loopback RTSP relay (`/live/<token>/`) so other phone apps cannot watch it.
 
-- `AgentGatewayProtocol.kt`: scopes, paths, event JSON, MCP tool schemas, plus `commonTest` unit tests.
-- `ui/AgentAccessScreen.kt`: toggle, paired-agent list, add (shows token once with Copy), scopes, revoke, "ask each time".
+### 5.4 Code changes
+
+New package `app/src/main/java/com/fersaiyan/cyanbridge/agentlink/`:
+
+- `AgentLinkService.kt`: foreground service (`connectedDevice`) owning the connection, notification and Stop action; started by the toggle.
+- `AgentLinkClient.kt`: OkHttp WebSocket (already a dependency, so nothing new to add) over `InternetRoute`, reconnect with backoff, token handshake.
+- `AgentLinkDispatcher.kt`: request routing, scope checks, rate limits, "ask each time" prompts.
+- `AgentMediaSource.kt`: adapters over existing code. Photo: `GlassesAiPhotoCapture.capture`. Recent media: MediaStore query on `SyncedMediaFolder.relativePath`. Live: start via `EyevueGlassesLiveConnection` (or the existing live manager), a headless libVLC player on the loopback relay URL feeding `EyevueVideoFrameOutput` into a latest-frame buffer, JPEG-encoded on request. The relay already serves several viewers, so the in-app preview and the link can watch at once.
+- `AgentLinkEvents.kt`: a `SharedFlow` fed from the hardware photo path (`ManualGlassesPhoto` acquisition), `GlassesMediaSyncCoordinator` completion and live start/stop.
+
+Shared module `shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/agentlink/`:
+
+- `AgentLinkProtocol.kt`: message types, scopes, binary frame header, plus `commonTest` unit tests.
+- `ui/AgentLinkScreen.kt`: toggle, pairing (code or QR), computer name, scopes, "ask each time", revoke.
 
 Edits:
 
-- `media/rtsp/GlassesRtspRelay.kt`: optional required path token; reject other paths with 404.
-- `AndroidManifest.xml`: the service (`exported="false"`), `FOREGROUND_SERVICE_CONNECTED_DEVICE` already present for other services.
-- `shared/.../ai/GlassesAssistantRoute`: new route `EXTERNAL_AGENT`. When chosen, the glasses' AI button sends `button_photo` plus the transcribed question as an event to subscribed agents instead of the Tasker handoff. This is the direct replacement for the path that feels flaky.
-- `app/build.gradle`: the Ktor dependencies.
+- `media/rtsp/GlassesRtspRelay.kt`: optional required path token; other paths get 404.
+- `AndroidManifest.xml`: the service, `exported="false"`.
+- `GlassesAssistantRoute`: a new route `AGENT_LINK`. When chosen, the glasses' AI button sends the photo and the transcribed question to OpenClaw as a `button_photo` event, and OpenClaw's answer can come back as a `speak` message that CyanBridge reads aloud through the existing `AssistantSpeaker`. This replaces the Tasker handoff for the button.
 
-### 5.4 Phasing
+New repository or folder for the OpenClaw plugin (TypeScript): listener, pairing, tools, events, optional RTSP re-serve.
 
-1. **PR A**: gateway service, auth, pairing UI, `/v1/status`, `/v1/photo`, `/v1/photos`, `/v1/events`. Tests: auth and Host/Origin checks, scope gating, rate limits (JVM tests), one HIL test that takes a photo through the gateway.
-2. **PR B**: live control, `/v1/live/frame`, MJPEG, tokenized RTSP.
-3. **PR C**: `EXTERNAL_AGENT` assistant route and the `/mcp` endpoint.
+### 5.5 Phasing
+
+1. **PR A (phone)** plus a minimal plugin: pairing, `status`, `take_photo`, `list_recent_media`, `get_media`, events. Tests: protocol and scope checks (JVM), one device test taking a photo from the computer.
+2. **PR B:** live control and frames.
+3. **PR C:** `AGENT_LINK` assistant route with spoken answers; optional full-video forwarding.
 
 ## 6. What each of your agents can actually accept
 
-The consumer assistant apps (ChatGPT, Gemini, Grok, Claude Duet) have no local API that another app can call, and their own live camera modes use the phone's camera only. There is no supported way on a stock Pixel to make the glasses appear as the phone's camera to them. So live video from the glasses can reach a model only through a developer API or an agent you control, never through those apps.
+The consumer apps (ChatGPT, Gemini, Grok, Claude Duet, Muse) have no local API that another app can call, and their live camera modes, where they have one, use the phone's own camera. There is no supported way on a stock Pixel to make the glasses appear as the phone's camera to them. So live video from the glasses can reach a model only through a developer API or an agent you control.
 
 | Agent | Photos | Live video | How |
 |---|---|---|---|
-| OpenClaw | Yes | Yes, as sampled frames (or full RTSP if it runs on the phone) | An OpenClaw plugin or skill that calls the gateway (`/v1/photo`, `/v1/live/frame`, `/v1/events`). If OpenClaw runs on the phone (Termux), it reaches `127.0.0.1` directly. If it runs on a computer, the gateway needs an opt-in tailnet listener (Tailscale, which StudioBridge already uses) with the same token checks. Best fit overall. |
-| Gemini | Yes | Yes, already | CyanBridge's built-in Gemini Live client already streams glasses frames to the Gemini Live API (`GeminiLiveVisionController`, `LIVE_FRAMES`). The Gemini app itself only takes shared photos, which is the flaky Tasker path today. |
-| ChatGPT | Yes, by share | Not in the app | The app takes a shared image (today's direct-share path, which works without Tasker when the phone is unlocked). Live only by sending sampled frames to the OpenAI API with your own key, which CyanBridge's remote OpenAI-compatible provider could do. API use is billed. |
-| Grok | Yes, by share (if the app accepts images from the share sheet) | Not in the app | Same shape as ChatGPT: share for photos; frames only through xAI's API with your own key, billed. |
-| Claude Duet | Yes, a photo you send it | No | No local API on the phone. A photo can reach it the ordinary way (you send it in a message); it cannot watch a stream. |
-| Muse | Unknown | Unknown | Not sure which Muse app this is; needs the app's name or link before it can be planned. |
+| OpenClaw (computer) | Yes | Yes, as frames; full video later | The agent link in section 5. |
+| Gemini | Yes | Yes, already | CyanBridge's built-in Gemini Live client already streams glasses frames to the Gemini Live API (`GeminiLiveVisionController`, `LIVE_FRAMES`). The Gemini app itself only takes shared photos, the flaky Tasker path today. |
+| ChatGPT | Yes, by share | Not in the app | The app takes a shared image (today's direct-share path works without Tasker when the phone is unlocked). Live only by sending frames to the OpenAI API with your own key, billed. |
+| Grok | Yes, by share, if the app accepts images from the share sheet | Not in the app | Same shape as ChatGPT; frames only through xAI's API with your own key, billed. |
+| Claude Duet | Yes, a photo you send it | No | No local API on the phone; it cannot watch a stream. |
+| Muse by Meta | Not confirmed | No | Muse's custom connectors run in Meta's cloud and can only reach services at a public URL, not your laptop or phone (per a Nov 22, 2026 guide quoting Meta's help pages). Its video chat is an avatar of the agent, not a camera feed in. No public API for sending it images was found. Meta says glasses support works through a wake word; no camera feed is described. Not recommended: reaching it would mean putting the glasses camera on the public internet. |
 
-What this means for the design: the gateway in section 5 serves OpenClaw (and any script) directly. For the apps, the practical improvement is a dependable **share** step (drop the AutoInput fallback, make the share the only path, and tell you plainly when the phone is locked) plus an "API" route per provider for live frames, built on the existing `AgentInferenceRouter` remote provider and Gemini Live code.
+For the apps, the practical fix is a dependable share step: drop the AutoInput fallback, make the share the only path, and say plainly when the phone is locked. OpenClaw can also be the bridge: once it has the frames, it can call whichever model API you choose.
 
 ## 7. Open questions
 
-- Should OpenClaw reach the gateway over your tailnet (OpenClaw on a computer), or will it run on the phone?
-- Should agents be able to start live video by themselves, or only watch when you started it?
-- Do you want audio as well (the relay keeps both RTP tracks, so RTSP already carries it)?
+- Should OpenClaw be able to start live video by itself, or only watch when you started it?
+- Do you want audio too? The relay keeps both RTP tracks, so full-video forwarding would carry it.
+- Is Tailscale already on the phone and the OpenClaw computer?
