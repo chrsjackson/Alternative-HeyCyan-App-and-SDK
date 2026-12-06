@@ -138,7 +138,7 @@ The consumer assistant apps (ChatGPT, Gemini, Grok, Claude Duet) have no local A
 
 What this means for the design: the gateway in section 5 serves OpenClaw (and any script) directly. For the apps, the practical improvement is a dependable **share** step (drop the AutoInput fallback, make the share the only path, and tell you plainly when the phone is locked) plus an "API" route per provider for live frames, built on the existing `AgentInferenceRouter` remote provider and Gemini Live code.
 
-### 5.5 Open questions
+## 7. Open questions
 
 - Should OpenClaw reach the gateway over your tailnet (OpenClaw on a computer), or will it run on the phone?
 - Should agents be able to start live video by themselves, or only watch when you started it?
