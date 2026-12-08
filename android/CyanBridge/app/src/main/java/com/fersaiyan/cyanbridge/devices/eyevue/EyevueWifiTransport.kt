@@ -89,6 +89,9 @@ class EyevueWifiTransport(
         if (!hasWifiPermission()) {
             return Result.failure(SecurityException("Nearby Wi-Fi or location permission is required"))
         }
+        com.fersaiyan.cyanbridge.network.DeviceWifi.unavailableMessage(context)?.let { message ->
+            return Result.failure(IOException(message))
+        }
         if (ssid.isBlank() || baseIp.isBlank()) {
             return Result.failure(IllegalArgumentException("Eyevue Wi-Fi SSID or IP is empty"))
         }
@@ -197,7 +200,10 @@ class EyevueWifiTransport(
                         if (resumed) return
                         resumed = true
                         if (continuation.isActive) {
-                            continuation.resumeWithException(IOException("Eyevue AP network unavailable"))
+                            // Wi-Fi turned off after the check above is rejected the same way.
+                            val message = com.fersaiyan.cyanbridge.network.DeviceWifi.unavailableMessage(context)
+                                ?: "Eyevue AP network unavailable"
+                            continuation.resumeWithException(IOException(message))
                         }
                     }
 

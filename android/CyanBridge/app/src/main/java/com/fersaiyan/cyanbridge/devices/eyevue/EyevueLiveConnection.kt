@@ -18,12 +18,15 @@ import java.util.concurrent.TimeUnit
 internal interface EyevueLiveConnection : GlassesLiveConnection
 
 internal class EyevueGlassesLiveConnection(context: Context, private val manager: EyevueManager) : EyevueLiveConnection {
+    private val appContext = context.applicationContext
     private val transport = EyevueWifiTransport(context)
     private var proxy: GlassesRtspRelay? = null
     private var commandAttempted = false
 
     override suspend fun open(onStatus: (String, String) -> Unit): String {
         if (!manager.isConnected()) throw IOException("Eyevue BLE is not connected")
+        // Check before the BLE live command, so the glasses don't start a hotspot we can't join.
+        com.fersaiyan.cyanbridge.network.DeviceWifi.unavailableMessage(appContext)?.let { throw IOException(it) }
         val project = manager.awaitProject() ?: throw IOException("Eyevue did not report its project/model")
         val profile = EyevueMediaProfile.fromProject(project)
         onStatus("Starting live mode", "Sending Eyevue 0x67 command")
