@@ -826,6 +826,10 @@ private fun CoreGlassesControls(
             WearingDetectionControl(state, onAction)
             Spacer(Modifier.height(8.dp))
         }
+        if (state.showEyevueControls) {
+            ShutterMuteControl(state, onAction)
+            Spacer(Modifier.height(8.dp))
+        }
         SectionTitle(stringResource(Res.string.dashboard_media_controls))
         ActionRow(
             primaryLabel = stringResource(Res.string.dashboard_photo),
@@ -953,6 +957,39 @@ private fun WearingDetectionControl(
                 onAction(GlassesDashboardAction.SetWearingDetection(enabled))
             },
             modifier = Modifier.testTag("wearing_detection_switch"),
+        )
+    }
+}
+
+@Composable
+private fun ShutterMuteControl(
+    state: GlassesDashboardUiState,
+    onAction: (GlassesDashboardAction) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("shutter_mute_control"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(stringResource(Res.string.dashboard_shutter_mute), style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = if (state.shutterMuted) {
+                    stringResource(Res.string.dashboard_shutter_muted_on)
+                } else {
+                    stringResource(Res.string.dashboard_shutter_muted_off)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = state.shutterMuted,
+            onCheckedChange = { muted ->
+                onAction(GlassesDashboardAction.SetShutterMuted(muted))
+            },
+            modifier = Modifier.testTag("shutter_mute_switch"),
         )
     }
 }

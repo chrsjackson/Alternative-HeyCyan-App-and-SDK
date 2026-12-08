@@ -375,6 +375,9 @@
     <string name="dashboard_enabled_on_glasses">Enabled on the glasses</string>
     <string name="dashboard_disabled_on_glasses">Disabled on the glasses</string>
     <string name="dashboard_load_settings_state">Load settings to read its current state</string>
+    <string name="dashboard_shutter_mute">Mute shutter sound</string>
+    <string name="dashboard_shutter_muted_on">Shutter and UI sounds muted on the glasses</string>
+    <string name="dashboard_shutter_muted_off">Shutter and UI sounds on</string>
     <string name="dashboard_ai_assistant">AI assistant</string>
     <string name="dashboard_phone_assistant">Phone Assistant</string>
     <string name="dashboard_custom_provider">Local / Pro / Tasker</string>
