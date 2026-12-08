@@ -156,6 +156,12 @@ interface SpokenQuestionSpeech {
     /** The user's language is English (the engines' summaries are mostly English). */
     fun englishSpeaker(): Boolean
 
+    /**
+     * The language answers must be spoken in (the app language tag), or null to leave replies unchecked. A model reply
+     * clearly in another language ([ReplyLanguage]) is asked for again in this one before it is spoken.
+     */
+    fun replyLanguageTag(): String? = null
+
     fun webResultsInstruction(answer: String?, snippets: List<String>, infoBox: String?): String
 
     fun webSearchEmpty(): String
@@ -324,6 +330,10 @@ class SpokenQuestionFlow(
         var answeredWithPhoto = withPhoto
         var stream: SpokenAnswerStream? = null
         var streamedChars = 0
+        // The app language when replies are checked ([ReplyLanguage]); a streamed answer starts speaking only once
+        // its first words show it is in that language.
+        val replyLanguage = speech.replyLanguageTag()?.takeIf(ReplyLanguage::supports)
+        var wrongLanguage = false
         try {
             val started = clock()
             var continued = continueSession == true
@@ -351,9 +361,20 @@ class SpokenQuestionFlow(
                             // An answer starts speaking as it is written (where the platform streams speech); one
                             // that waits for the coming photo is answered in the next turn instead.
                             val route = SpokenDecisionParser.routeOf(text)
-                            if (comingPhoto == null && (route == SpokenRoute.ANSWER || (withPhoto && route == SpokenRoute.CAMERA))) {
+                            if (!wrongLanguage && comingPhoto == null &&
+                                (route == SpokenRoute.ANSWER || (withPhoto && route == SpokenRoute.CAMERA))
+                            ) {
                                 val speakable = SpokenDecisionParser.speakablePrefix(text)
-                                if (speakable.length > streamedChars) {
+                                // Before the first words are spoken, hold them until their language can be judged; a
+                                // reply in another language is not streamed (it is asked for again after the decision).
+                                val held = stream == null && replyLanguage != null &&
+                                    ReplyLanguage.wordCount(speakable) < ReplyLanguage.MIN_WORDS
+                                if (stream == null && replyLanguage != null && !held &&
+                                    ReplyLanguage.isOffTarget(speakable, replyLanguage)
+                                ) {
+                                    wrongLanguage = true
+                                }
+                                if (!held && !wrongLanguage && speakable.length > streamedChars) {
                                     if (stream == null) stream = speech.answerStream()
                                     stream?.append(speakable.substring(streamedChars))
                                     streamedChars = speakable.length
@@ -450,7 +471,9 @@ class SpokenQuestionFlow(
 
             // The answer that has been speaking since its first words (finished after the turn's events).
             var streamedAnswer: SpokenAnswerStream? = null
-            val spokenReply: String? = when (decision.route) {
+            // The web text a [search] answer was written from (kept for asking it again in the app language).
+            var webNote: String? = null
+            var spokenReply: String? = when (decision.route) {
                 SpokenRoute.ANSWER -> if (comingPhoto != null) answerWithComingPhoto(comingPhoto) else {
                     val answer = decision.payload.ifBlank { SpokenDecisionParser.clean(fullReply()) }
                     val open = stream
@@ -488,7 +511,11 @@ class SpokenQuestionFlow(
                             SpokenConversation.pendingNote = "You told them: $it"
                         }
                     when (val plan = WebAnswerPolicy.plan(web, englishSpeaker)) {
-                        is WebAnswerPlan.FromModel -> answerFrom(speech.webResultsInstruction(plan.answer, plan.snippets, plan.infoBox))
+                        is WebAnswerPlan.FromModel -> {
+                            val note = speech.webResultsInstruction(plan.answer, plan.snippets, plan.infoBox)
+                            webNote = note
+                            answerFrom(note)
+                        }
                         is WebAnswerPlan.ReadOut -> plan.answer.also { SpokenConversation.pendingNote = "You answered from a web search: $it" }
                         is WebAnswerPlan.Fixed ->
                             (if (plan.nothingFound) speech.webSearchEmpty() else speech.webSearchFailed(plan.offline))
@@ -509,6 +536,48 @@ class SpokenQuestionFlow(
                 }
                 SpokenRoute.IGNORE -> null
             }
+            // A model's answer in another language than the app's is asked for once more in the app language before it
+            // is spoken (a streamed answer was judged on its first words before it started).
+            val modelAnswer = decision.route == SpokenRoute.ANSWER || decision.route == SpokenRoute.CAMERA ||
+                (decision.route == SpokenRoute.SEARCH && webNote != null)
+            val firstReply = spokenReply?.let(SpokenDecisionParser::clean).orEmpty()
+            val heardLanguage = ReplyLanguage.detect(firstReply)
+            var corrected = false
+            if (replyLanguage != null && modelAnswer && streamedAnswer == null && firstReply.isNotBlank() &&
+                (wrongLanguage || ReplyLanguage.isOffTarget(firstReply, replyLanguage))
+            ) {
+                PlatformLogger.w(
+                    LANGUAGE_TAG,
+                    "Reply in $heardLanguage, not $replyLanguage: asking again (turn=$turn route=${decision.route})",
+                )
+                val photos = listOfNotNull(photoPath ?: questionPhoto)
+                val again = answerInSession(ReplyLanguage.correctionNote(replyLanguage))
+                    ?: answerRecording(
+                        photos,
+                        listOfNotNull(webNote, ReplyLanguage.strictNote(replyLanguage)).joinToString("\n\n"),
+                    )
+                if (again.isNotBlank()) {
+                    corrected = true
+                    spokenReply = again
+                    if (SpokenConversation.pendingNote != null) {
+                        SpokenConversation.pendingNote = "You told them: ${SpokenDecisionParser.clean(again)}"
+                    }
+                }
+            }
+            if (modelAnswer) {
+                val finalText = spokenReply?.let(SpokenDecisionParser::clean).orEmpty()
+                val finalLanguage = ReplyLanguage.detect(finalText)
+                PlatformLogger.i(
+                    LANGUAGE_TAG,
+                    "turn=$turn provider=${brain.name} route=${decision.route} app=${speech.replyLanguageTag()} " +
+                        "checked=${replyLanguage != null} streamed=${streamedAnswer != null} first=$heardLanguage " +
+                        "corrected=$corrected final=$finalLanguage text=${finalText.take(80)}",
+                )
+                events.emit(
+                    "reply_language",
+                    "app=${speech.replyLanguageTag()} first=$heardLanguage corrected=$corrected final=$finalLanguage",
+                )
+            }
             // The next turn uses the conversation only after this reply has finished.
             fullReply()
             val sessionTokens = if (continueSession != null) brain.sessionTokens() else null
@@ -519,11 +588,12 @@ class SpokenQuestionFlow(
                     "text=${spokenReply?.let(SpokenDecisionParser::clean) ?: "[${decision.route.tag}]"}",
             )
             val streamed = streamedAnswer
+            val reply = spokenReply
             if (streamed != null) {
                 // Queue the rest of the streamed answer and wait until it was spoken.
-                withTimeoutOrNull(settings.answerSpeechTimeoutMs) { streamed.finish(SpokenDecisionParser.clean(spokenReply.orEmpty())) }
-            } else if (!spokenReply.isNullOrBlank()) {
-                withTimeoutOrNull(settings.answerSpeechTimeoutMs) { speech.speakAnswer(SpokenDecisionParser.clean(spokenReply)) }
+                withTimeoutOrNull(settings.answerSpeechTimeoutMs) { streamed.finish(SpokenDecisionParser.clean(reply.orEmpty())) }
+            } else if (!reply.isNullOrBlank()) {
+                withTimeoutOrNull(settings.answerSpeechTimeoutMs) { speech.speakAnswer(SpokenDecisionParser.clean(reply)) }
             }
             return decision.route
         } catch (failure: Throwable) {
@@ -536,6 +606,9 @@ class SpokenQuestionFlow(
 
     companion object {
         private const val TAG = "AIHijack"
+
+        /** Logcat tag of the per-turn reply language line (app language, the reply's language, any correction). */
+        const val LANGUAGE_TAG = "VoiceLanguage"
 
         /** Replies starting with this are model failures (Android's local provider). */
         const val MODEL_ERROR_PREFIX = "Local Models error"

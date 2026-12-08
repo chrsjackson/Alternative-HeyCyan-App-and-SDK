@@ -154,6 +154,7 @@ class AssistantSpeaker(context: Context) {
                 Log.w(TAG, "Text-to-speech voice unavailable for $tag")
             }
             Log.i("ImageQuestionAudio", "TTS language tag=$tag result=$result")
+            Log.i("VoiceLanguage", "TTS tag=$tag result=$result voice=${engine?.voiceDescription}")
         }
         val id = utteranceId ?: "utt_${System.currentTimeMillis()}"
         GlassesQuestionTestHooks.emit("speak", text)
