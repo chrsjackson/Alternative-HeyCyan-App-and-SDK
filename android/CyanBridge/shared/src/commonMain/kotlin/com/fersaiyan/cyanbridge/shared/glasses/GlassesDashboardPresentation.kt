@@ -33,6 +33,7 @@ data class GlassesDashboardUiState(
     val showGeminiLiveImageDelay: Boolean = false,
     val geminiLiveImageDelaySeconds: Int = 0,
     val wearingDetectionEnabled: Boolean? = null,
+    val shutterMuted: Boolean = false,
     val videoRecordingDurationSeconds: Int? = null,
     val videoRecordingDurationOptionsSeconds: List<Int> = emptyList(),
     val audioRecordingDurationSeconds: Int? = null,
@@ -420,6 +421,7 @@ sealed interface GlassesDashboardAction {
     data class SetGeminiLiveImageDelay(val seconds: Int) : GlassesDashboardAction
     data object RefreshRecordingSettings : GlassesDashboardAction
     data class SetWearingDetection(val enabled: Boolean) : GlassesDashboardAction
+    data class SetShutterMuted(val muted: Boolean) : GlassesDashboardAction
     data class SetVideoRecordingDuration(val seconds: Int) : GlassesDashboardAction
     data class SetAudioRecordingDuration(val seconds: Int) : GlassesDashboardAction
     data object TestVoiceQuestion : GlassesDashboardAction

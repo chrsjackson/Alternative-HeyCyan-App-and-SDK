@@ -160,6 +160,7 @@ object GlassesFamilyProfiles {
             // quality commands are identified and validated in the future.
             GlassesCapability.RECORDING_SETTINGS,
             GlassesCapability.WEARING_DETECTION,
+            GlassesCapability.SHUTTER_MUTE,
             GlassesCapability.WAKE_WORD,
             GlassesCapability.DEVELOPER_TOOLS,
             GlassesCapability.FIRMWARE_UPDATE,

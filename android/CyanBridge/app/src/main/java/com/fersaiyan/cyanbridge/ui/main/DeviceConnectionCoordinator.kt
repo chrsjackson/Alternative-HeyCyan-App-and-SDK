@@ -82,6 +82,7 @@ internal class DeviceConnectionCoordinator(
                 connectionLabel = eyevue.connectionLabel,
                 batteryPercent = eyevue.batteryPercent,
                 storageLabel = eyevue.storageCount?.toString() ?: "--",
+                shutterMuted = eyevue.shutterMuted,
             )
         }
     }

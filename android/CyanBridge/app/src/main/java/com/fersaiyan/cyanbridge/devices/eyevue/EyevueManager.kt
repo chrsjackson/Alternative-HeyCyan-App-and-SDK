@@ -49,6 +49,8 @@ data class EyevueState(
     val isAudioRecording: Boolean = false,
     val aiWakeWordEnabled: Boolean? = null,
     val localOfflineSpeechEnabled: Boolean? = null,
+    val systemVolume: Int? = null,
+    val shutterMuted: Boolean = false,
     val lastError: String? = null,
 )
 
@@ -63,6 +65,8 @@ sealed interface RcspInstallProgress {
 
 /** Owns Eyevue's native BLE connection and exposes vendor commands to the app. */
 class EyevueManager private constructor(context: Context) {
+    private val appContext = context.applicationContext
+
     companion object {
         private const val TAG = "EyevueManager"
         private const val RCSP_IDLE_TIMEOUT_MS = 20_000L
@@ -71,6 +75,8 @@ class EyevueManager private constructor(context: Context) {
         private const val RCSP_RECONNECT_ATTEMPTS = 20
         private const val RCSP_RECONNECT_DELAY_MS = 3_000L
         private const val RCSP_CANCEL_POLL_MS = 500L
+        /** Unverified fallback only: used if we've never read a live SYSTEM volume before muting. */
+        private const val DEFAULT_UNMUTED_SYSTEM_VOLUME = 10
 
         @Volatile
         private var instance: EyevueManager? = null
@@ -86,7 +92,9 @@ class EyevueManager private constructor(context: Context) {
 
     private val client = EyevueGattClient(context.applicationContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _state = MutableStateFlow(EyevueState())
+    private val _state = MutableStateFlow(
+        EyevueState(shutterMuted = EyevueShutterPreferences.isMuted(appContext)),
+    )
     private val _wakeWordEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private var connectJob: Job? = null
     private val photoCapture = NativeGlassesPhotoCapture(
@@ -344,6 +352,31 @@ class EyevueManager private constructor(context: Context) {
         "get volume",
     )
 
+    /** volumeType: EyevueProtocol.PARAM_VOLUME_SYSTEM/MEDIA/CALL. level: vendor seekbar progress. */
+    fun setVolume(volumeType: Int, level: Int) = send(
+        EyevueProtocol.buildSetVolumePacket(volumeType, level),
+        "set volume",
+    )
+
+    /**
+     * Mutes (or restores) the glasses' own SYSTEM sound channel only - the shutter click and UI
+     * beeps - leaving media and call volume untouched. Confirmed on hardware: muting SYSTEM
+     * silences the AI-photo shutter click without affecting the photo capture itself.
+     */
+    fun setShutterMuted(muted: Boolean) {
+        if (muted) {
+            _state.value.systemVolume?.takeIf { it > 0 }
+                ?.let { EyevueShutterPreferences.saveVolumeBeforeMute(appContext, it) }
+            setVolume(EyevueProtocol.PARAM_VOLUME_SYSTEM, 0)
+        } else {
+            val restore = EyevueShutterPreferences.volumeBeforeMute(appContext)
+                ?: DEFAULT_UNMUTED_SYSTEM_VOLUME
+            setVolume(EyevueProtocol.PARAM_VOLUME_SYSTEM, restore)
+        }
+        EyevueShutterPreferences.setMuted(appContext, muted)
+        _state.value = _state.value.copy(shutterMuted = muted)
+    }
+
     fun setWearingDetection(enabled: Boolean) = send(
         EyevueProtocol.buildWearDetectionPacket(enabled),
         "set wearing detection",
@@ -553,6 +586,10 @@ class EyevueManager private constructor(context: Context) {
         }
         EyevueProtocol.parseWifiSsid(frame)?.let { ssid ->
             _state.value = _state.value.copy(wifiSsid = ssid, lastError = null)
+        }
+        EyevueProtocol.parseVolume(frame)?.let { volume ->
+            _state.value = _state.value.copy(systemVolume = volume.system)
+            Log.d(TAG, "Eyevue volume system=${volume.system} media=${volume.media} call=${volume.call}")
         }
         EyevueProtocol.parseCustomer(frame)?.let { customer ->
             _state.value = _state.value.copy(

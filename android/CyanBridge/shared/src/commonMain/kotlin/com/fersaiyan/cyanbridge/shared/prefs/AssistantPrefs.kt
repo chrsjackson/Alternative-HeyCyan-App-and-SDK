@@ -51,6 +51,13 @@ object AssistantPrefs {
         val imageDelaySeconds = int("live_image_delay", 0)
     }
 
+    /** Eyevue's vendor SYSTEM sound channel (shutter click, UI beeps) independent of media/call. */
+    object Eyevue : PrefsFile("eyevue_prefs") {
+        val shutterMuted = boolean("shutter_muted", false)
+        /** Vendor seekbar progress read just before muting, to restore on unmute; -1 = none seen yet. */
+        val volumeBeforeMute = int("volume_before_mute", -1)
+    }
+
     /**
      * OpenAI-compatible server behind the Local provider. The API key is in [RemoteOpenAiSecrets]
      * on Android and in the Keychain on iOS.
@@ -81,7 +88,7 @@ object AssistantPrefs {
     }
 
     val files: List<PrefsFile> = listOf(
-        Provider, WakeWord, ImageQuestions, LegacyVisionProfile, Language, GeminiLive,
+        Provider, WakeWord, ImageQuestions, LegacyVisionProfile, Language, GeminiLive, Eyevue,
         RemoteOpenAi, RemoteOpenAiSecrets, QuestionRouting,
     )
 }

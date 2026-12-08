@@ -241,7 +241,8 @@ class GlassesDashboardController(
             GlassesDashboardAction.RefreshRecordingSettings,
             is GlassesDashboardAction.SetVideoRecordingDuration,
             is GlassesDashboardAction.SetAudioRecordingDuration,
-            is GlassesDashboardAction.SetWearingDetection -> reportNoCapability(family, action)
+            is GlassesDashboardAction.SetWearingDetection,
+            is GlassesDashboardAction.SetShutterMuted -> reportNoCapability(family, action)
         }
     }
 
