@@ -59,6 +59,8 @@ import com.fersaiyan.cyanbridge.BuildConfig
 import com.fersaiyan.cyanbridge.MainActivity
 import com.fersaiyan.cyanbridge.R
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaAccessState
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionResult
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaRaybanManager
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaDatPermissions
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaRegistrationNotices
@@ -69,9 +71,6 @@ import com.fersaiyan.cyanbridge.shared.ui.glasses.MetaSetupChoiceSection
 import com.fersaiyan.cyanbridge.shared.glasses.MetaPairingIssueAction
 import com.fersaiyan.cyanbridge.shared.glasses.resolveMetaPairingIssue
 import com.fersaiyan.cyanbridge.ui.debug.DebugLogSupport
-import com.meta.wearable.dat.core.Wearables
-import com.meta.wearable.dat.core.types.Permission
-import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.launch
 
 data class MetaPairingScreenState(
@@ -217,19 +216,19 @@ class MetaPairingDestination : NavScreen() {
         }
 
     private val glassesCameraPermissionLauncher =
-        registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
+        registerForActivityResult(MetaCameraPermissionContract()) { result ->
             requestingGlassesCameraPermission = false
-            result.fold(
-                onSuccess = { status ->
-                    val granted = status == PermissionStatus.Granted
-                    manager.recordCameraPermissionResult(granted)
-                    if (!granted) manager.reportExternalError("cameraPermission", "Meta glasses camera permission was denied. Approve camera access in Meta AI and try again.")
-                },
-                onFailure = { error, _ ->
+            when (result) {
+                MetaCameraPermissionResult.Granted -> manager.recordCameraPermissionResult(true)
+                MetaCameraPermissionResult.Denied -> {
                     manager.recordCameraPermissionResult(false)
-                    manager.reportExternalError("cameraPermission", error.description)
-                },
-            )
+                    manager.reportExternalError("cameraPermission", "Meta glasses camera permission was denied. Approve camera access in Meta AI and try again.")
+                }
+                is MetaCameraPermissionResult.Failed -> {
+                    manager.recordCameraPermissionResult(false)
+                    manager.reportExternalError("cameraPermission", result.description)
+                }
+            }
             refreshState(checkGlassesCamera = false)
         }
 
@@ -400,7 +399,7 @@ class MetaPairingDestination : NavScreen() {
             }
             !screenState.glassesCameraGranted -> {
                 requestingGlassesCameraPermission = true
-                glassesCameraPermissionLauncher.launch(Permission.CAMERA)
+                glassesCameraPermissionLauncher.launch(Unit)
             }
             else -> startActivity(
                 Intent(this, MainActivity::class.java).apply {

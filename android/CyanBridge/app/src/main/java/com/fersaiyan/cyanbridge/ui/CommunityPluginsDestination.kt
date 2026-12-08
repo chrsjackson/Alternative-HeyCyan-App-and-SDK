@@ -18,6 +18,8 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fersaiyan.cyanbridge.ai.router.AiProviderPrefs
 import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaRaybanManager
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionResult
 import com.fersaiyan.cyanbridge.media.autocapture.AutoAudioCapturePrefs
 import com.fersaiyan.cyanbridge.media.autocapture.AutoAudioCaptureService
 import com.fersaiyan.cyanbridge.devices.memomind.webplugin.MemoMindWebPluginsActivity
@@ -45,9 +47,6 @@ import com.fersaiyan.cyanbridge.shared.ui.plugins.CommunityPluginsScreen
 import com.fersaiyan.cyanbridge.shared.ui.plugins.CommunityPluginsViewModel
 import com.fersaiyan.cyanbridge.tasker.TaskerProfileGuidance
 import com.fersaiyan.cyanbridge.ui.main.openAppDestination
-import com.meta.wearable.dat.core.Wearables
-import com.meta.wearable.dat.core.types.Permission
-import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -104,11 +103,11 @@ class CommunityPluginsDestination : NavScreen() {
     }
 
     private val metaWearablePermissionLauncher =
-        registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
+        registerForActivityResult(MetaCameraPermissionContract()) { result ->
             val pluginId = pendingMetaCameraPlugin
             pendingMetaCameraPlugin = null
             if (pluginId == null) return@registerForActivityResult
-            if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
+            if (result == MetaCameraPermissionResult.Granted) {
                 applyNativePluginToggle(pluginId, enabled = true)
             } else {
                 val manager = MetaRaybanManager.getInstance(this)
@@ -288,7 +287,7 @@ class CommunityPluginsDestination : NavScreen() {
                     onGranted = { applyNativePluginToggle(pluginId, enabled = true) },
                     onRequestNeeded = {
                         pendingMetaCameraPlugin = pluginId
-                        metaWearablePermissionLauncher.launch(Permission.CAMERA)
+                        metaWearablePermissionLauncher.launch(Unit)
                     },
                     onError = { error ->
                         android.util.Log.e(

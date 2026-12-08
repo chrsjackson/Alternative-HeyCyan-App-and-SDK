@@ -43,6 +43,7 @@ import com.meta.wearable.dat.core.types.Device
 import com.meta.wearable.dat.core.types.DeviceCompatibility
 import com.meta.wearable.dat.core.types.DeviceIdentifier
 import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.LinkState
 import com.meta.wearable.dat.core.types.WearablesError
@@ -76,6 +77,10 @@ import kotlin.coroutines.resumeWithException
 
 /**
  * Owns the single Android DAT session used by CyanBridge's Meta camera source.
+ *
+ * Compiled only when the Meta Wearables DAT SDK is on the classpath (a GitHub Packages token is
+ * set). src/metadatoff/java holds a stub with the same public API for builds without it; keep
+ * the two in step when this class's public members or nested types change.
  *
  * DAT state is collected from the SDK rather than inferred from button presses. The
  * manager deliberately does not use the HeyCyan BLE, media, P2P, or OTA paths.
@@ -517,7 +522,7 @@ class MetaRaybanManager private constructor(context: Context) {
                                 onSuccess = { status ->
                                     if (status == PermissionStatus.Granted) MetaCameraPermissionCheck.Granted else MetaCameraPermissionCheck.Denied
                                 },
-                                onFailure = { error, _ -> MetaCameraPermissionCheck.Failed(error, error.description) },
+                                onFailure = { error, _ -> MetaCameraPermissionCheck.Failed(error.isReconnectingPermissionError(), error.description) },
                             )
                         }
                     }
@@ -1406,6 +1411,12 @@ class MetaRaybanManager private constructor(context: Context) {
         DatStreamState.CLOSED -> StreamState.CLOSED
     }
 }
+
+/** DAT transport errors that clear once the glasses link comes up; the camera check retries only these. */
+internal fun PermissionError.isReconnectingPermissionError(): Boolean =
+    this == PermissionError.NO_DEVICE ||
+        this == PermissionError.NO_DEVICE_WITH_CONNECTION ||
+        this == PermissionError.CONNECTION_ERROR
 
 /** Converts the DAT camera's raw I420 frames into Android bitmaps for shared consumers. */
 private object YuvToBitmapConverter {

@@ -34,6 +34,7 @@ import com.fersaiyan.cyanbridge.glasses.GlassesSession
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionLease
 import com.fersaiyan.cyanbridge.glasses.HeyCyanRecordingControls
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
+import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
 import com.fersaiyan.cyanbridge.glasses.BackgroundGlassesCommandPermit
 import com.fersaiyan.cyanbridge.wifiadb.DefaultWifiAdbDebugControllerFactory
 import com.fersaiyan.cyanbridge.wifiadb.WifiAdbDebugCoordinator
@@ -152,7 +153,6 @@ import com.fersaiyan.cyanbridge.ui.appearance.rememberAppearanceSettings
 import com.fersaiyan.cyanbridge.shared.ui.CyanBridgeApp
 import com.fersaiyan.cyanbridge.ui.theme.CyanBridgeTheme
 import android.content.ClipboardManager
-import com.meta.wearable.dat.core.Wearables
 import com.fersaiyan.cyanbridge.ai.questions.ExternalAssistantHandoff
 import com.fersaiyan.cyanbridge.ai.questions.GlassesQuestionHost
 import com.fersaiyan.cyanbridge.ai.questions.GlassesQuestions
@@ -794,7 +794,7 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val metaWearablePermissionLauncher =
-        registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
+        registerForActivityResult(MetaCameraPermissionContract()) { result ->
             metaRaybanUi.onWearablePermissionResult(result)
         }
 
