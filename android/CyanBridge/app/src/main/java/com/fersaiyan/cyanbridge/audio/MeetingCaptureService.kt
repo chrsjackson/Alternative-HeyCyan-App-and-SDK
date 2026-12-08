@@ -24,10 +24,12 @@ import com.fersaiyan.cyanbridge.plugins.PluginVoicePermissions
 import com.fersaiyan.cyanbridge.shared.audio.AudioSessionRequest
 import com.fersaiyan.cyanbridge.ui.MyApplication
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -60,6 +62,9 @@ class MeetingCaptureService : Service() {
     private var autoStopJobActive: Boolean = false
 
     private var audioSession: AudioSessionHandle? = null
+
+    /** Bluetooth routing and MediaRecorder start; Stop pressed meanwhile cancels it. */
+    private var startJob: Job? = null
 
     private val notificationManager by lazy {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -107,6 +112,10 @@ class MeetingCaptureService : Service() {
             return
         }
 
+        // Started with startForegroundService: go foreground before anything that can stop the
+        // service (mic busy, Stop during Bluetooth routing), or Android crashes the app.
+        startForeground(NOTIFICATION_ID, buildNotification(isRecording = true, source = null))
+
         this.deviceClass = deviceClass
         this.timerDurationSec = timerSec
         this.startedAtMs = System.currentTimeMillis()
@@ -118,7 +127,7 @@ class MeetingCaptureService : Service() {
         val session = AudioSessionCoordinator.tryOpen(this, AudioSessionRequest.Recording(TAG))
         audioSession = session
 
-        serviceScope.launch {
+        startJob = serviceScope.launch {
             // Prefer glasses (Bluetooth) mic when available.
             val route = session?.connectRoute() ?: AudioRouteResult.PHONE
             if (!route.bluetoothActive) Log.d(TAG, "Bluetooth mic not detected; using phone mic")
@@ -163,6 +172,13 @@ class MeetingCaptureService : Service() {
                 false
             }
 
+            if (!isActive) {
+                // Stop was pressed while the recorder was starting; stopCapture already cleaned up.
+                recorder?.let { r -> runCatching { r.stop() }; runCatching { r.release() } }
+                recorder = null
+                return@launch
+            }
+
             if (!startOk) {
                 // If we failed to start recording, release any BT routing changes.
                 audioSession?.close()
@@ -170,6 +186,7 @@ class MeetingCaptureService : Service() {
                 // If meeting capture never started, undo the pause.
                 AutoAudioCapturePrefs.setPausedForMeeting(applicationContext, false)
                 broadcastState(isRecording = false, error = "Failed to start recording")
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return@launch
             }
@@ -199,13 +216,23 @@ class MeetingCaptureService : Service() {
     private fun stopCapture(stopReason: String?) {
         val session = audioSession
         val r = recorder ?: run {
+            val startup = startJob
+            startJob = null
+            if (startup?.isActive == true) {
+                // Stopped before recording began (Bluetooth routing still connecting): undo the start.
+                startup.cancel()
+                AutoAudioCapturePrefs.setPausedForMeeting(applicationContext, false)
+                broadcastState(isRecording = false, stopReason = stopReason)
+            }
             if (session != null && audioSession === session) {
                 audioSession = null
                 session.close()
             }
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
+        startJob = null
         recorder = null
         audioSession = null
 

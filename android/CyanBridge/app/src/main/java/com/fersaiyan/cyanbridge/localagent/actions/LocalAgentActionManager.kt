@@ -72,17 +72,23 @@ object LocalAgentActionManager {
             return TaskerExecutionBackend.execute(context, action).success
         }
 
-        val dao = MyApplication.database.pendingActionDao()
-        dao.insert(
-            PendingAction(
-                ts = System.currentTimeMillis(),
-                source = source,
-                actionJson = serializeAction(action),
-                status = "pending",
-            )
-        )
+        queueForApproval(context, action, source)
         return false
     }
+
+    /** Stores [action] as a pending approval and returns its row id, so a reply can name exactly this action. */
+    suspend fun queueForApproval(
+        context: Context,
+        action: LocalAgentAction,
+        source: String = "agent",
+    ): Long = MyApplication.database.pendingActionDao().insert(
+        PendingAction(
+            ts = System.currentTimeMillis(),
+            source = source,
+            actionJson = serializeAction(action),
+            status = "pending",
+        )
+    )
 
     private fun actionToJson(action: LocalAgentAction): JSONObject {
         val obj = JSONObject()

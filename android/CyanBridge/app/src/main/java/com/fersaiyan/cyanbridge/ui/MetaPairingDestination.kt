@@ -56,7 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.fersaiyan.cyanbridge.BuildConfig
-import com.fersaiyan.cyanbridge.MainActivity
+import com.fersaiyan.cyanbridge.ui.main.MainActivityIntents
 import com.fersaiyan.cyanbridge.R
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaAccessState
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
@@ -369,8 +369,7 @@ class MetaPairingDestination : NavScreen() {
             screenState.debugMockEnabled -> {
                 // Mock bypasses Meta AI install/registration for testing
                 startActivity(
-                    Intent(this, MainActivity::class.java).apply {
-                        putExtra(MainActivity.EXTRA_START_META_IMAGE_QUESTION, true)
+                    MainActivityIntents.metaImageQuestion(this).apply {
                         addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     },
                 )
@@ -402,8 +401,7 @@ class MetaPairingDestination : NavScreen() {
                 glassesCameraPermissionLauncher.launch(Unit)
             }
             else -> startActivity(
-                Intent(this, MainActivity::class.java).apply {
-                    putExtra(MainActivity.EXTRA_START_META_IMAGE_QUESTION, true)
+                MainActivityIntents.metaImageQuestion(this).apply {
                     addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 },
             )

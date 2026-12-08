@@ -59,6 +59,8 @@ class TaskerLocalAgentService : Service() {
     private var loopJob: Job? = null
     private val cancelRequested = AtomicBoolean(false)
     private var approvalDeferred: CompletableDeferred<Boolean>? = null
+    /** The pending_actions row [approvalDeferred] is asking about. */
+    private var approvalPendingActionId: Long? = null
     private lateinit var approvalVoiceSession: LocalAgentApprovalVoiceSession
     private val decisionEngine by lazy {
         SingleTokenDecisionEngine(
@@ -191,7 +193,14 @@ class TaskerLocalAgentService : Service() {
             }
             LocalAgentIntents.ACTION_RESUME_AFTER_APPROVAL -> {
                 val rejected = intent.getBooleanExtra(LocalAgentIntents.EXTRA_REJECTED, false)
-                approvalDeferred?.takeIf { !it.isCompleted }?.complete(!rejected)
+                val resolvedId = intent.getLongExtra(LocalAgentIntents.EXTRA_PENDING_ACTION_ID, -1L)
+                // Only the action the agent is waiting on resumes it: approving an older queued row
+                // from Pending Actions must not count as approving the one being asked about.
+                if (resolvedId == approvalPendingActionId) {
+                    approvalDeferred?.takeIf { !it.isCompleted }?.complete(!rejected)
+                }
+                // Started only to deliver this resume (the agent had already stopped): don't linger.
+                if (loopJob?.isActive != true) stopSelf(startId)
             }
             LocalAgentIntents.ACTION_DEMO -> startLoop("Open the notification shade, then return home.")
         }
@@ -342,12 +351,12 @@ class TaskerLocalAgentService : Service() {
                     val needsApproval = requireConfirm && risk == LocalAgentActionManager.Risk.HIGH
 
                     if (needsApproval) {
-                        LocalAgentActionManager.processPlannedAction(
+                        val pendingActionId = LocalAgentActionManager.queueForApproval(
                             applicationContext,
                             action,
                             source = "tasker_agent",
                         )
-                        when (awaitApprovalConversation(goal, action)) {
+                        when (awaitApprovalConversation(goal, action, pendingActionId)) {
                             ApprovalOutcome.APPROVED -> {
                                 resultParts += "${action.javaClass.simpleName}: approved_and_executed_through_tasker"
                                 if (action is LocalAgentAction.SendEmail) {
@@ -443,9 +452,11 @@ class TaskerLocalAgentService : Service() {
     private suspend fun awaitApprovalConversation(
         goal: String,
         action: LocalAgentAction,
+        pendingActionId: Long,
     ): ApprovalOutcome {
         val deferred = CompletableDeferred<Boolean>()
         approvalDeferred = deferred
+        approvalPendingActionId = pendingActionId
         LocalAgentPrefs.clearLastApprovalVoiceReply(applicationContext)
         val deadline = System.currentTimeMillis() + APPROVAL_TIMEOUT_MS
         var prompt = LocalAgentApprovalClarifier.initialPrompt(action)
@@ -481,12 +492,12 @@ class TaskerLocalAgentService : Service() {
                 when (LocalAgentApprovalCoordinator.classifyReply(reply)) {
                     LocalAgentApprovalCoordinator.ReplyKind.APPROVE -> {
                         setStatus("Voice approval received", null)
-                        val result = LocalAgentApprovalCoordinator.handleReply(applicationContext, reply)
+                        val result = LocalAgentApprovalCoordinator.handleReply(applicationContext, reply, pendingActionId)
                         return if (result.executed) ApprovalOutcome.APPROVED else ApprovalOutcome.EXECUTION_FAILED
                     }
                     LocalAgentApprovalCoordinator.ReplyKind.REJECT -> {
                         setStatus("Voice rejection received", null)
-                        LocalAgentApprovalCoordinator.handleReply(applicationContext, reply)
+                        LocalAgentApprovalCoordinator.handleReply(applicationContext, reply, pendingActionId)
                         return ApprovalOutcome.REJECTED
                     }
                     LocalAgentApprovalCoordinator.ReplyKind.UNKNOWN -> {
@@ -514,7 +525,10 @@ class TaskerLocalAgentService : Service() {
             }
             ApprovalOutcome.TIMED_OUT
         } finally {
-            if (approvalDeferred === deferred) approvalDeferred = null
+            if (approvalDeferred === deferred) {
+                approvalDeferred = null
+                approvalPendingActionId = null
+            }
         }
     }
 

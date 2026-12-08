@@ -26,4 +26,6 @@ object LocalAgentIntents {
     const val EXTRA_USER_MESSAGE = "user_message"
     const val EXTRA_APPROVAL_REPLY = "approval_reply"
     const val EXTRA_REJECTED = "rejected"
+    /** The pending_actions row an approval reply was about (Long); absent means "the oldest pending". */
+    const val EXTRA_PENDING_ACTION_ID = "pending_action_id"
 }
