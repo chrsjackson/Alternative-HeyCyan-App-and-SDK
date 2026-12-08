@@ -88,6 +88,11 @@ fun interface WearingDetectionControl {
     fun setWearingDetection(enabled: Boolean)
 }
 
+/** Mutes the glasses' own SYSTEM sound channel (shutter click, UI beeps) independent of media/call volume. */
+fun interface ShutterSoundControl {
+    fun setShutterMuted(muted: Boolean)
+}
+
 /**
  * Photo for an AI question. The family delivers the image through its own photo callback;
  * [requestAiPhoto] returns false when the request could not be sent.

@@ -129,6 +129,7 @@ object GlassesManagerGating {
         is GlassesDashboardAction.SetVideoRecordingDuration,
         is GlassesDashboardAction.SetAudioRecordingDuration -> GlassesCapability.RECORDING_SETTINGS
         is GlassesDashboardAction.SetWearingDetection -> GlassesCapability.WEARING_DETECTION
+        is GlassesDashboardAction.SetShutterMuted -> GlassesCapability.SHUTTER_MUTE
         GlassesDashboardAction.AddDeviceListener,
         GlassesDashboardAction.StartClassicBluetoothScan,
         GlassesDashboardAction.DumpOtaInfo,

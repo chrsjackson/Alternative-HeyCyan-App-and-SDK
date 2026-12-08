@@ -15,6 +15,7 @@ import com.fersaiyan.cyanbridge.bridge.core.LivePreviewTransport
 import com.fersaiyan.cyanbridge.bridge.core.MediaSyncTransport
 import com.fersaiyan.cyanbridge.bridge.core.OnboardRecording
 import com.fersaiyan.cyanbridge.bridge.core.RecordingSettingsControl
+import com.fersaiyan.cyanbridge.bridge.core.ShutterSoundControl
 import com.fersaiyan.cyanbridge.bridge.core.VolumeReporting
 import com.fersaiyan.cyanbridge.bridge.core.WearingDetectionControl
 import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
@@ -143,6 +144,8 @@ internal class EyevueGlasses(private val context: GlassesDeviceContext) : Androi
     }
 
     override val wearingDetection = WearingDetectionControl { enabled -> manager.setWearingDetection(enabled) }
+
+    override val shutterSound = ShutterSoundControl { muted -> manager.setShutterMuted(muted) }
 
     override val livePreview = object : LivePreviewTransport {
         override fun startPreview() {

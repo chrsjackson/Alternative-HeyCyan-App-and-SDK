@@ -16,6 +16,8 @@ data class EyevueCustomer(val project: String, val customer: String)
  */
 data class EyevueDeviceInfo(val bluetoothVersion: String, val cameraVersion: String?, val deviceVersion: Int)
 
+data class EyevueVolume(val system: Int, val media: Int, val call: Int)
+
 data class EyevueVoiceAssistantStatus(
     val localOfflineSpeechEnabled: Boolean,
     val aiWakeWordEnabled: Boolean,
@@ -69,6 +71,8 @@ object EyevueProtocol {
     const val CMD_START_VOICE_STREAM = 87
     const val CMD_GET_VOICE_ASSISTANT_STATUS = 113
     const val CMD_SET_VOICE_ASSISTANT_STATUS = 114
+    /** Vendor APP_SET_VOLUME; CMD_CONTROL_VOLUME (50) above is an unused vendor constant. */
+    const val CMD_SET_VOLUME = 112
 
     const val CMD_RECEIVE_BATTERY = 83
     const val CMD_RECEIVE_WIFI_INFO = 37
@@ -103,6 +107,11 @@ object EyevueProtocol {
     const val PARAM_AUDIO_STOP = 0x00
     const val PARAM_WIFI_AP = 0x30
     const val PARAM_WIFI_P2P = 0x31
+
+    // Vendor Command.Param: SOUND_SYSTEM/SOUND_MEDIA/SOUND_CALL, three independent channels.
+    const val PARAM_VOLUME_SYSTEM = 0
+    const val PARAM_VOLUME_MEDIA = 1
+    const val PARAM_VOLUME_CALL = 2
 
     fun buildDatagram(commandId: Int, payload: ByteArray = byteArrayOf()): ByteArray {
         require(commandId in 0..0xFF) { "Eyevue command must fit in one byte" }
@@ -158,6 +167,10 @@ object EyevueProtocol {
     fun buildGetDeviceInfoPacket(): ByteArray = valuePacket(CMD_GET_DEVICE_INFO, 0)
     fun buildGetMediaCountPacket(): ByteArray = valuePacket(CMD_GET_MEDIA_COUNT, 0)
     fun buildGetVolumePacket(): ByteArray = valuePacket(CMD_GET_VOLUME, 0)
+
+    /** volumeType: one of PARAM_VOLUME_SYSTEM/MEDIA/CALL. level: vendor seekbar progress (0..max). */
+    fun buildSetVolumePacket(volumeType: Int, level: Int): ByteArray =
+        twoValuePacket(CMD_SET_VOLUME, volumeType, level)
 
     fun buildGetWifiInfoPacket(p2p: Boolean = false): ByteArray =
         valuePacket(CMD_GET_WIFI_INFO, if (p2p) PARAM_WIFI_P2P else PARAM_WIFI_AP)
@@ -246,6 +259,16 @@ object EyevueProtocol {
             isCharging = frame.payload[0].toInt() == 1,
         )
         else -> null
+    }
+
+    /** Vendor VolumeValueBean: three independent channels, in this order. */
+    fun parseVolume(frame: EyevueFrame): EyevueVolume? {
+        if (frame.commandId != CMD_GET_VOLUME || frame.payload.size < 3) return null
+        return EyevueVolume(
+            system = frame.payload[0].toInt() and 0xFF,
+            media = frame.payload[1].toInt() and 0xFF,
+            call = frame.payload[2].toInt() and 0xFF,
+        )
     }
 
     fun parseWifiSsid(frame: EyevueFrame): String? {
