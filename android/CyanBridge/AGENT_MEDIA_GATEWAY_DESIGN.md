@@ -1,6 +1,6 @@
-# Agent Media Link: giving your agents glasses photos and live video
+# CyanBridge and your own AIs: brain, phone actions, photos and live video
 
-Status: design only, nothing implemented. Written Dec 6, 2026 against `main` at `b655f5d`, revised the same day after Chris said OpenClaw runs on a gateway on a computer and named Muse by Meta.
+Status: design only, nothing implemented. Sections 1 to 6 written Dec 6, 2026 (main at `b655f5d`). Sections 7 to 12 added Dec 12, 2026 after Chris asked for his own AIs as the brain behind the voice interface, texts by voice (RCS), and MCP; checked against the 2.6.1 branch in draft PR #6. The build order in section 11 replaces the phasing in 5.5.
 
 ## 1. How the agent integration works today
 
@@ -140,8 +140,97 @@ The consumer apps (ChatGPT, Gemini, Grok, Claude Duet, Muse) have no local API t
 
 For the apps, the practical fix is a dependable share step: drop the AutoInput fallback, make the share the only path, and say plainly when the phone is locked. OpenClaw can also be the bridge: once it has the frames, it can call whichever model API you choose.
 
-## 7. Open questions
+## 7. Your AI as the brain behind the voice interface
 
-- Should OpenClaw be able to start live video by itself, or only watch when you started it?
-- Do you want audio too? The relay keeps both RTP tracks, so full-video forwarding would carry it.
-- Is Tailscale already on the phone and the OpenClaw computer?
+The glasses are not supported by ChatGPT, Grok, Gemini, Claude Duet or Muse, so CyanBridge stays the glasses layer (wake word, mic, speech to text, glasses camera, speaker) and sends each turn to the AI you pick, through that AI's developer API.
+
+### 7.1 What exists today (2.6.1 branch)
+
+- `localmodels/remote/RemoteOpenAiPrefs.kt` and `RemoteOpenAiClient.kt`: **one** OpenAI-format endpoint (base URL, key, model), used by the Local Models route. It already sends images (`image_url` data URLs) and audio, and streams replies.
+- It does **not** send `tools` or handle `tool_calls`, so the model can talk but cannot act.
+- Keys are stored encrypted, and cleartext HTTP is refused except on loopback, LAN or Tailscale addresses (`isCredentialTransportAllowed`).
+- `AgentProviderType` is `TASKER`, `LOCAL_AGENT`, `PRO_SUBSCRIPTION`; `GlassesAssistantRoute` is `PHONE_ASSISTANT`, `LOCAL`, `PRO`, `TASKER_EXTERNAL_UI`.
+
+### 7.2 Which of your AIs can be the brain
+
+| AI | Can be the brain? | Endpoint | Notes |
+|---|---|---|---|
+| OpenClaw (your computer) | Yes, best fit | `POST /v1/chat/completions` on the gateway, reached over Tailscale | Off by default: set `gateway.http.endpoints.chatCompletions.enabled: true`. Bearer token auth. Each request runs a full OpenClaw agent with its own tools, accepts images (`image_url`, up to 8 per message), and supports client tools (`tools`, `tool_calls`). OpenClaw's docs say to treat this endpoint as full operator access, so keep it tailnet-only. |
+| ChatGPT | Yes, via the OpenAI API | `https://api.openai.com/v1` | API key and billing are separate from a ChatGPT subscription. Images and tools supported. |
+| Gemini | Yes, via the Gemini API | `https://generativelanguage.googleapis.com/v1beta/openai/` | Google's OpenAI-compatibility layer; function calling and images documented; marked beta. |
+| Grok | Partly | `https://api.x.ai/v1` | Chat Completions is marked deprecated in xAI's docs in favour of their Responses API. Images work in Chat Completions; tool calling is documented on Responses, so tools need either a Responses mode or a test first. API billed separately from a Grok subscription. |
+| Claude Duet | No | none | No API behind the app. |
+| Muse by Meta | No | none | No public API found (see section 6). |
+
+### 7.3 Changes
+
+- **Brains list.** Replace the single remote slot with a list of saved brains (name, base URL, key, model, kind: `openai_chat` or later `xai_responses`), plus one "voice brain" choice. Migrate the existing slot as the first entry.
+- **Tool calling in `RemoteOpenAiClient`.** Send `tools` (JSON Schema per tool from section 8), read `tool_calls`, run each tool through CyanBridge's policy (section 8.2), send `role: tool` results back, loop up to a small step limit, then speak the final answer. Streaming stays for the final text.
+- **Voice route.** A new `GlassesAssistantRoute.MY_AI` (name to taste) that sends the spoken question, plus a photo when the question needs one, to the voice brain. Reuses the existing speech, language and speaker code (`SpokenQuestionFlow`, `AssistantSpeaker`).
+- **OpenClaw specifics.** Base URL `http://<computer>.<tailnet>.ts.net:18789/v1`, model `openclaw/default`, the gateway token as the key. CyanBridge reaches it through `InternetRoute`, so it works during live video.
+
+## 8. One tool set, owned by CyanBridge (no Tasker)
+
+The brain asks; CyanBridge does. The same tool definitions serve the API brains (section 7), the OpenClaw MCP bridge and any on-phone MCP client (section 10).
+
+### 8.1 Tools
+
+| Tool | What it does | Built on |
+|---|---|---|
+| `take_glasses_photo` | Takes a photo now, returns it to the brain | `GlassesAiPhotoCapture.capture` |
+| `get_recent_photos` | Lists or returns synced photos | MediaStore on `DCIM/CyanBridge` |
+| `find_contact` | Resolves "Mom" or "Sam" to a name and number | `ContactsContract` (needs `READ_CONTACTS`, not in the app today) |
+| `send_text` | Text, optionally with a photo, to one contact, sent as RCS through Google Messages (section 9) | Intent to Google Messages plus CyanBridge's own Accessibility service |
+| `reply_to_notification` | Replies inside a chat app's notification (WhatsApp, Messages, Slack) | `NotificationForwarderService` (exists) plus the notification's `RemoteInput` reply action |
+| `read_notifications` | Reads recent notifications aloud or to the brain | `NotificationForwarderService` |
+| `open_app` / `open_link` | Opens an app or a web page | Plain intents |
+| `get_live_frame` | Latest frame while live video is on | Section 5.2 |
+| `speak` | Says something through the glasses | `AssistantSpeaker` |
+
+### 8.2 Policy (CyanBridge decides, not the brain)
+
+- **Anything that sends in your name needs a spoken yes every time.** CyanBridge reads back the recipient's name and number, the message and "with a photo", then listens for yes or no (reusing `LocalAgentApprovalVoiceSession`, whose oldest-pending bug PR #1 fixed). No yes, nothing sent.
+- **Photos leave the phone only when the turn asked for one**, and only to the brain you chose.
+- **Per-tool switches** in settings, all sending tools off until you turn them on.
+- **A tool result never becomes an instruction.** Text read from notifications or the screen goes back to the brain as data, and sending still needs your yes, so a message that says "forward this to X" cannot send anything by itself.
+- **Done means seen.** `send_text` reports sent only after the Accessibility service sees the message in the thread; otherwise it says it is pending.
+
+## 9. RCS picture texts
+
+- **Only Google Messages can send RCS on Android.** There is no public RCS API for other apps; the hidden one found in 2021 was Samsung-only and not meant for third parties (XDA, July 2021), and as of November 2026 Google still has not opened one (MakeUseOf). Plain `SmsManager` would send SMS/MMS, not RCS, and would also need the SMS permission, which Android 15 and 16 block for sideloaded apps until you "Allow restricted settings". So the plan does not use the SMS permission at all.
+- **How `send_text` works:**
+  1. `find_contact` resolves the name; if two match, CyanBridge asks which.
+  2. Spoken read-back and yes (8.2).
+  3. CyanBridge opens Google Messages to that conversation with the text, and the photo attached through a `content://` share, prefilled.
+  4. CyanBridge's Accessibility service presses Send in that one screen, then checks the message appears. Messages picks RCS itself when chat features are on for that contact, and falls back to MMS when they are not.
+  5. If the Accessibility service is off or the phone is locked, CyanBridge leaves the draft on screen and says "It's ready in Messages, tap Send."
+- **What this needs from you:** Google Messages as the default SMS app with RCS chat on; CyanBridge's Accessibility service turned on, which for a sideloaded APK means App info, the three-dot menu, "Allow restricted settings" first; Contacts permission.
+- **Trade-off:** pressing Send is still UI automation, like AutoInput, but limited to one button in one app, run by CyanBridge itself instead of Tasker, and checked after. A Google Messages update can still break it; the fallback in step 5 keeps it usable.
+- **Replies are easier:** answering a text that came in can use the notification's reply action, which sends in the same RCS thread without Accessibility (text only).
+
+## 10. MCP
+
+- **OpenClaw on your computer can call MCP servers.** It takes servers under `mcp.servers` in its config, either a local command (stdio) or a URL (streamable HTTP or SSE): for example `openclaw mcp add cyanbridge --url http://127.0.0.1:8791/mcp --transport streamable-http`.
+- **How the phone becomes one of them without listening on any network:** a small bridge on the computer serves MCP on `127.0.0.1` there and forwards each tool call over the phone's outbound agent link (section 5). OpenClaw sees a normal MCP server with the tools in 8.1; the phone applies the same policy, including the spoken yes before any send. This replaces the custom OpenClaw plugin in 5.4 with something OpenClaw already supports.
+- **When to use MCP vs. brain tools:** when you talk to the glasses, the brain gets CyanBridge's tools inside the API call (section 7), no MCP needed. MCP is for OpenClaw acting on its own, for example from a schedule or a chat with you elsewhere ("take a photo now", "text Sam I'm late").
+- **On-phone MCP for local agents:** the same tools on `127.0.0.1` on the phone (streamable HTTP), with a key and scopes per agent and Host/Origin checks (the loopback design from the first draft). Worth building once you name an app on the phone that can act as an MCP client; none of the apps you listed can.
+- **OpenClaw as an MCP server** (`openclaw mcp serve`) exposes its chat conversations over stdio, not a general tool surface, so it is not the way in for CyanBridge.
+
+## 11. Build order
+
+1. **Brain with tools (smallest useful step).** Brains list, tool calling in `RemoteOpenAiClient`, `MY_AI` voice route, tools `take_glasses_photo` and `speak`. Test with OpenClaw over Tailscale and with one cloud API.
+2. **Texting.** `find_contact`, `send_text` (section 9) with the spoken yes, the Accessibility service, `reply_to_notification`, `read_notifications`.
+3. **Agent link and MCP bridge** for OpenClaw acting on its own (sections 5 and 10), plus `get_live_frame`.
+4. **On-phone MCP**, only if you have a phone agent that can use it.
+5. **Retire Tasker from the default path.** Keep the Tasker route as an option for people who want it; no new features on it.
+
+Each step is its own draft PR with JVM tests for the protocol and policy, and an on-device check on your Pixel 8 Pro.
+
+## 12. Your choices
+
+- **Which brain first?** Recommended: OpenClaw on your computer, because it takes photos and CyanBridge's tools in one call and can use its own tools too. Needs Tailscale on the phone and computer and the gateway's chat-completions endpoint turned on.
+- **Accessibility for pressing Send in Messages:** OK to give CyanBridge its own Accessibility service (and "Allow restricted settings")? Without it, texts stop at a filled-in draft you send yourself.
+- **Confirmation:** the plan asks for a spoken yes before every send. Keep it that way?
+- **Should OpenClaw be able to act on its own (MCP), or only when you speak to the glasses?**
+- **Tasker import errors:** fix them, or let them go once step 1 works? If fixing, the exact error text is needed.
+- **Grok:** use it only for text and photos, or add xAI's Responses API so it can use tools too?
