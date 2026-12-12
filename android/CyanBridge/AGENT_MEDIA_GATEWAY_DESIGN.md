@@ -167,7 +167,7 @@ The glasses are not supported by ChatGPT, Grok, Gemini, Claude Duet or Muse, so 
 - **Brains list.** Replace the single remote slot with a list of saved brains (name, base URL, key, model, kind: `openai_chat` or later `xai_responses`), plus one "voice brain" choice. Migrate the existing slot as the first entry.
 - **Tool calling in `RemoteOpenAiClient`.** Send `tools` (JSON Schema per tool from section 8), read `tool_calls`, run each tool through CyanBridge's policy (section 8.2), send `role: tool` results back, loop up to a small step limit, then speak the final answer. Streaming stays for the final text.
 - **Voice route.** A new `GlassesAssistantRoute.MY_AI` (name to taste) that sends the spoken question, plus a photo when the question needs one, to the voice brain. Reuses the existing speech, language and speaker code (`SpokenQuestionFlow`, `AssistantSpeaker`).
-- **OpenClaw specifics.** Base URL `http://<computer>.<tailnet>.ts.net:18789/v1`, model `openclaw/default`, the gateway token as the key. CyanBridge reaches it through `InternetRoute`, so it works during live video.
+- **OpenClaw specifics.** Base URL `http://<computer>.<tailnet>.ts.net:18789/v1`, model `openclaw/default`, the gateway token as the key. The gateway must also listen on its tailnet address, not only loopback (check OpenClaw's gateway bind setting). CyanBridge reaches it through `InternetRoute`, so it works during live video.
 
 ## 8. One tool set, owned by CyanBridge (no Tasker)
 
