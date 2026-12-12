@@ -922,7 +922,7 @@ class MainActivity : AppCompatActivity() {
 
         // Lazily register the import/download notify listener the first time we need it.
         handleMetaRegistrationIntent(intent)
-        handleTaskerCommand(intent)
+        taskerCommands.handleTaskerCommand(intent)
         maybeStartMetaImageQuestion(intent)
         maybeHandleDebugGlassesEvent(intent)
         InternalIntentToken.consume(intent)
@@ -1213,7 +1213,7 @@ class MainActivity : AppCompatActivity() {
         if (handleMetaRegistrationIntent(intent)) {
             updateMetaRaybanUiState()
         }
-        handleTaskerCommand(intent)
+        taskerCommands.handleTaskerCommand(intent)
         maybeStartMetaImageQuestion(intent)
         maybeHandleDebugGlassesEvent(intent)
         InternalIntentToken.consume(intent)
@@ -1542,10 +1542,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestBatteryStatus(showToast: Boolean) {
         deviceConnection.requestBatteryStatus(showToast)
-    }
-
-    private fun handleTaskerCommand(startIntent: Intent?) {
-        taskerCommands.handleTaskerCommand(startIntent)
     }
 
     private fun showDownloadFlowPicker() {
