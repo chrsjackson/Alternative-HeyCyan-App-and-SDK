@@ -36,6 +36,7 @@ class TaskerImportNamesTest {
         assertTrue(text.contains("Project: P"))
         assertTrue(text.contains("Profiles: A, B"))
         assertTrue(text.contains("Tasks: T"))
+        assertTrue(text.contains("force-stopping Tasker undoes it"))
     }
 
     @Test

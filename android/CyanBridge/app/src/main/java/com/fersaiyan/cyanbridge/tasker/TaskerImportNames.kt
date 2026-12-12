@@ -23,6 +23,7 @@ data class TaskerImportNames(
         if (tasks.isNotEmpty()) append("\nTasks: ").append(tasks.joinToString(", "))
         append("\n\nIf you see them in Tasker, delete them first: long-press each one and tap the trash icon. ")
         append("Profiles are on the Profiles tab and tasks on the Tasks tab; check every project tab, including Base. ")
+        append("Leave Tasker with the back button, or Menu, Exit, Save, so it keeps the change; force-stopping Tasker undoes it. ")
         append("Then come back and tap Import.")
     }
 
