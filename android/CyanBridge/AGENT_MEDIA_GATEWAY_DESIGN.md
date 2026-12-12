@@ -1,6 +1,6 @@
 # CyanBridge and your own AIs: brain, phone actions, photos and live video
 
-Status: design only, nothing implemented. Sections 1 to 6 written Dec 6, 2026 (main at `b655f5d`). Sections 7 to 12 added Dec 12, 2026 after Chris asked for his own AIs as the brain behind the voice interface, texts by voice (RCS), and MCP; checked against the 2.6.1 branch in draft PR #6. The build order in section 11 replaces the phasing in 5.5.
+Status: design only, nothing implemented. Sections 1 to 6 written Dec 6, 2026 (main at `b655f5d`). Sections 7 to 10, 12 and 13 added Dec 12, 2026 after Chris asked for his own AIs as the brain behind the voice interface, texts by voice (RCS), and MCP; checked against the 2.6.1 branch. Section 11 added Dec 12, 2026 for talking to each AI inside its own app with glasses photos, driven by Tasker. The build order in section 12 replaces the phasing in 5.5.
 
 ## 1. How the agent integration works today
 
@@ -216,8 +216,55 @@ The brain asks; CyanBridge does. The same tool definitions serve the API brains 
 - **On-phone MCP for local agents:** the same tools on `127.0.0.1` on the phone (streamable HTTP), with a key and scopes per agent and Host/Origin checks (the loopback design from the first draft). Worth building once you name an app on the phone that can act as an MCP client; none of the apps you listed can.
 - **OpenClaw as an MCP server** (`openclaw mcp serve`) exposes its chat conversations over stdio, not a general tool surface, so it is not the way in for CyanBridge.
 
-## 11. Build order
+## 11. Talking to each AI inside its own app (second path, Tasker-driven)
 
+This path sits beside the API brain of section 7. Here you talk to ChatGPT, Gemini or Grok inside its own phone app, in that app's own voice mode, and the glasses act as its headset and its camera. You get each app's own voice, memory and features. The cost is that CyanBridge has to drive another company's screens, which is what Tasker and AutoInput are for. You said using Tasker here is fine.
+
+### 11.1 What the code already gives us (2.6.1 branch)
+
+- **The glasses are a Bluetooth headset to the phone.** EyeVue gets a Classic bond for calls and media (HFP and A2DP), and `BluetoothCommunicationRoute` already finds the glasses among Android's communication devices. Any app that records through Android's call-style (communication) route hears the glasses' mic, and replies play in the glasses.
+- **A "phone assistant" mode exists.** `GlassesAssistantMode.PHONE_ASSISTANT` makes the glasses' voice gesture call `ExternalAssistantHandoff.launchPhoneAssistant()`, which wakes the screen and sends `ACTION_VOICE_COMMAND`. That opens whichever app is Android's default digital assistant.
+- **A Tasker route exists.** `GlassesAssistantRoute.TASKER_EXTERNAL_UI` sends the `AI_EVENT` broadcast to Tasker profiles (`gemini-v3`, `chatgpt-v1`) that drive the app with AutoInput. Your Gemini profile now imports and verifies (PR #7). There is no Grok profile and no Grok `ImageAutomationTarget`.
+- **Photo handoff today shares into a new chat.** `handOffImage` uses `ACTION_SEND`. In all three apps a share opens a fresh compose screen, which ends or leaves a running voice session. That is why the photo step below goes through the app's own "+" button instead.
+
+### 11.2 What each app can do (checked Dec 12, 2026)
+
+| | Gemini | ChatGPT | Grok |
+|---|---|---|---|
+| Default digital assistant | Yes (Android's own) | Yes, a normal option now | Yes, recently added (one blog source, Dec 7, 2026; not confirmed by xAI) |
+| Voice mode | Gemini Live | ChatGPT Voice ("Live"), now inside the regular chat; the older Advanced/Standard modes retired Dec 11, 2026 | Grok voice mode |
+| Photo while talking | Yes. Since an Oct 2026 redesign, Live has a "+" with Photos, Files, Drive and Share screen. Not offered when Live is started from the overlay | Yes. Help Center: "While Voice is active, use the add button in the message bar to attach an available image." No video or screen share in the new Live | Not confirmed; needs a look on your phone |
+| Glasses mic (Bluetooth headset) | Not documented; Live is built for earbuds, expected to work | Mixed user reports: works for some; LE Audio and "calls over Bluetooth" settings change it | Not documented |
+| Existing Tasker profile | `gemini-v3` (imports now) | `chatgpt-v1` (written for the old voice UI; needs redoing for Live) | None |
+
+Sources: OpenAI Help Center "ChatGPT Voice / GPT Live FAQ"; 9to5Google, Oct 26, 2026 (Gemini Live redesign); Android Authority, Jan 22, 2025 (Gemini Live images and files); iTechify, Dec 7, 2026 (ChatGPT and Grok as default assistant); OpenAI community thread on Bluetooth headsets (2025 posts).
+
+### 11.3 How it would work
+
+1. **Start talking (glasses voice gesture).** A new route `IN_APP_ASSISTANT` with a chosen app. CyanBridge releases its own mic and SCO (it already does, `stopGlassesAiAudio`), wakes the screen, and sends `AI_EVENT type=voice app=<app>`. A Tasker task opens that app straight into its voice mode: Gemini through its Live shortcut, ChatGPT through its voice shortcut or the voice button in the chat bar, Grok through its voice button. If the chosen app is also the default assistant, `ACTION_VOICE_COMMAND` is the fallback when Tasker isn't there.
+2. **Talk.** The app's own voice mode uses the glasses as the headset. CyanBridge stays out of the audio while the session runs.
+3. **Add a photo (glasses photo gesture during a session).** CyanBridge takes the photo with `GlassesAiPhotoCapture` and saves it to the phone's gallery (a "CyanBridge" album) so it is the newest picture. Then it sends `AI_EVENT type=photo_into_chat app=<app>`. The Tasker task taps the app's "+", then Photos, picks the newest picture and sends it. You keep talking about it in the same voice conversation.
+4. **"Send a picture to the app" outside a session.** Same capture, then `ACTION_SEND` into a new chat (today's handoff), with the existing Tasker step that presses Send.
+5. **End.** Saying goodbye or the app's own close; CyanBridge takes its mic back when the glasses' next voice gesture arrives or the app leaves the foreground.
+
+### 11.4 What's fragile
+
+- **Screen taps break when an app updates its layout.** ChatGPT changed its voice UI this week, and Gemini's "+" is two months old. Each profile needs a version check and a clear "this step failed" message spoken in the glasses, not silence.
+- **The phone has to be unlocked** for the photo step, because Tasker can only tap an unlocked screen. Voice alone can start over the lock screen for the default assistant, but the "+" cannot.
+- **Only one app can be the default assistant.** The others start through Tasker only.
+- **Bluetooth mic routing differs by app and phone settings.** It has to be tried with your glasses on your Pixel 8 Pro for each app before we build on it.
+- **Mic tug-of-war.** If CyanBridge's own wake listening or Live holds the headset mic, the other app hears nothing. The route must hand the mic over fully and only take it back on the next gesture.
+- **Security.** The `AI_EVENT` broadcast should go only to Tasker's package (`setPackage`), the photo should be passed as a content URI with a one-off read grant, and the existing gap where any app can make the glasses take a photo (bug audit) has to be closed first, because this path makes photos easier to trigger.
+
+### 11.5 Recommendation
+
+Do this path first with **Gemini**: it can be the default assistant, Live already takes photos mid-conversation, your `gemini-v3` profile imports, and Google builds Live for Bluetooth earbuds. Add **ChatGPT** second, with a new Tasker profile for its in-chat voice. Add **Grok** once you've checked on your phone that its voice mode can take a photo. Keep the API brain (section 7) as the path for things the apps can't do from the glasses, like texting by voice.
+
+Before any code: a 10-minute check on your phone with the glasses on, for each app: start voice mode, see whether it hears you through the glasses, and try adding a photo with "+" mid-conversation.
+
+## 12. Build order
+
+0. **In-app path for Gemini (section 11)**, if you'd rather start there: the `IN_APP_ASSISTANT` route, the two `AI_EVENT` types, the gallery album, a Tasker profile update, and the broadcast lockdown. ChatGPT and Grok profiles follow.
 1. **Brain with tools (smallest useful step).** Brains list, tool calling in `RemoteOpenAiClient`, `MY_AI` voice route, tools `take_glasses_photo` and `speak`. Test with OpenClaw over Tailscale and with one cloud API.
 2. **Texting.** `find_contact`, `send_text` (section 9) with the spoken yes, the Accessibility service, `reply_to_notification`, `read_notifications`.
 3. **Agent link and MCP bridge** for OpenClaw acting on its own (sections 5 and 10), plus `get_live_frame`.
@@ -226,11 +273,13 @@ The brain asks; CyanBridge does. The same tool definitions serve the API brains 
 
 Each step is its own draft PR with JVM tests for the protocol and policy, and an on-device check on your Pixel 8 Pro.
 
-## 12. Your choices
+## 13. Your choices
 
 - **Which brain first?** Recommended: OpenClaw on your computer, because it takes photos and CyanBridge's tools in one call and can use its own tools too. Needs Tailscale on the phone and computer and the gateway's chat-completions endpoint turned on.
 - **Accessibility for pressing Send in Messages:** OK to give CyanBridge its own Accessibility service (and "Allow restricted settings")? Without it, texts stop at a filled-in draft you send yourself.
 - **Confirmation:** the plan asks for a spoken yes before every send. Keep it that way?
 - **Should OpenClaw be able to act on its own (MCP), or only when you speak to the glasses?**
-- **Tasker import errors:** fix them, or let them go once step 1 works? If fixing, the exact error text is needed.
+- **Which path first: in-app (section 11) or the API brain (section 7)?** Recommended: in-app with Gemini, since Tasker works for you now.
+- **Which app is your default assistant?** Only one can be. Gemini is recommended for the in-app path.
+- **Is it OK that adding a photo needs the phone unlocked?** Otherwise the photo goes into a new chat instead.
 - **Grok:** use it only for text and photos, or add xAI's Responses API so it can use tools too?
