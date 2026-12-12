@@ -34,7 +34,6 @@ import com.fersaiyan.cyanbridge.glasses.GlassesSession
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionLease
 import com.fersaiyan.cyanbridge.glasses.HeyCyanRecordingControls
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
-import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
 import com.fersaiyan.cyanbridge.glasses.BackgroundGlassesCommandPermit
 import com.fersaiyan.cyanbridge.wifiadb.DefaultWifiAdbDebugControllerFactory
 import com.fersaiyan.cyanbridge.wifiadb.WifiAdbDebugCoordinator
@@ -154,6 +153,7 @@ import com.fersaiyan.cyanbridge.ui.appearance.rememberAppearanceSettings
 import com.fersaiyan.cyanbridge.shared.ui.CyanBridgeApp
 import com.fersaiyan.cyanbridge.ui.theme.CyanBridgeTheme
 import android.content.ClipboardManager
+import com.meta.wearable.dat.core.Wearables
 import com.fersaiyan.cyanbridge.ai.questions.ExternalAssistantHandoff
 import com.fersaiyan.cyanbridge.ai.questions.GlassesQuestionHost
 import com.fersaiyan.cyanbridge.ai.questions.GlassesQuestions
@@ -262,6 +262,7 @@ class MainActivity : AppCompatActivity() {
     )
     private var showDownloadFlowPicker by mutableStateOf(false)
     private var showOfficialHeyCyanWarningDialog by mutableStateOf(false)
+    private val liveVoiceTip by lazy { com.fersaiyan.cyanbridge.ui.main.LiveVoiceTipController(this, { questions.assistantMode }, questions::startLiveNow) }
     private val deviceNotifyListener by lazy { MyDeviceNotifyListener() }
     private var otaSessionLease: GlassesSessionLease? = null
     private var livePreviewSessionLease: GlassesSessionLease? = null
@@ -795,11 +796,9 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val metaWearablePermissionLauncher =
-        registerForActivityResult(MetaCameraPermissionContract()) { result ->
+        registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
             metaRaybanUi.onWearablePermissionResult(result)
         }
-
-    // Transcription UI moved to the "Transcriptions & recordings" section
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -839,6 +838,7 @@ class MainActivity : AppCompatActivity() {
             },
             appearanceSettings = appearance,
             onOpenDestination = ::navigateToDestination,
+            onSpeakText = { text -> questions.speaker.speak(text) }, // Accessible "Repeat answer" (speakVision would re-record it)
             liveVideoSlot = {
                 GlassesLiveVideoSlot(
                     dashboardState = dashboardState,
@@ -884,6 +884,7 @@ class MainActivity : AppCompatActivity() {
                 },
             )
         }
+        liveVoiceTip.Dialog(otherDialogShown = showOfficialHeyCyanWarningDialog)
     }
 
     /** The glasses screen's setup; it runs once the screen is first shown (after onboarding, or on Back from a deep link). */
@@ -904,10 +905,12 @@ class MainActivity : AppCompatActivity() {
         observeOtaState()
         observeLivePreviewState()
         observeWifiAdbDebugState()
-        // Transcription UI moved to the "Transcriptions & recordings" section
         logLargeDataHandlerMethodsOnce()
         // Check for app updates
         VersionUpdateChecker.checkForUpdates(this)
+        // Load the glasses scan-name hints and refresh them from the website (~weekly).
+        com.fersaiyan.cyanbridge.devices.GlassesCatalogClient.loadAndRefresh(this)
+        com.fersaiyan.cyanbridge.localmodels.readiness.LocalModelReadinessMonitor.onAppOpened(this) // resume/prepare the model
         // Initialize TTS
         questions.startSpeech(questionHost)
 
@@ -931,6 +934,7 @@ class MainActivity : AppCompatActivity() {
     /** Was onStart: the glasses screen became visible (app in front, no screen over it). */
     private fun onGlassesStart() {
         ProductAnalyticsLifecycle.onGlassesScreenStarted(this)
+        liveVoiceTip.maybeShow()
         if (!EventBus.getDefault().isRegistered(this)) {
             EventBus.getDefault().register(this)
         }
@@ -1218,6 +1222,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleMetaRegistrationIntent(callbackIntent: Intent): Boolean {
         if (!callbackIntent.data?.scheme.equals("cyanbridge", ignoreCase = true)) return false
         val manager = getOrCreateMetaRaybanManager()
+        if (manager.handleMetaAiRegistrationRequest(this, callbackIntent)) return true
         return manager.handleRegistrationCallback(callbackIntent)
     }
 
@@ -1400,6 +1405,9 @@ class MainActivity : AppCompatActivity() {
         }
         updateConnectionStatus(event.connect)
         if (event.connect) {
+            // HeyCyan events (photo ready, wake word, buttons) need this listener; it was only added at
+            // start-up, so switching to HeyCyan from other glasses left it missing. Re-adding is a no-op.
+            if (!isMetaRaybanSelected()) LargeDataHandler.getInstance().addOutDeviceListener(100, deviceNotifyListener)
             otaManager.onBluetoothConnected()
             requestBatteryStatus(showToast = false)
         } else {
@@ -1527,8 +1535,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     // --- end Chapter 5 meeting capture ---
-
-    // --- Transcription UI moved to the Media screen (RecordingsListDestination, per item) ---
 
     private fun updateBatteryText(battery: Int?) {
         deviceConnection.updateBatteryText(battery)
@@ -1661,7 +1667,8 @@ class MainActivity : AppCompatActivity() {
         mediaSync.abandonDownloadP2pForBluetoothDisconnect()
     }
 
-    private fun isOfficialSyncActive(): Boolean = mediaSync.isOfficialSyncActive()
+    /** Vendor-parity or hotspot sync owns the BLE IP / Wi-Fi error notifications. */
+    private fun isOfficialSyncActive(): Boolean = mediaSync.isOfficialSyncActive() || mediaSync.isHotspotSyncActive()
 
     private fun onDownloadBleIp(ip: String) {
         mediaSync.onDownloadBleIp(ip)

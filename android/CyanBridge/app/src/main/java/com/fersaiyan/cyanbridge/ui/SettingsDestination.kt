@@ -67,6 +67,7 @@ import com.fersaiyan.cyanbridge.ai.speaker.SpeakerModelStore
 import com.fersaiyan.cyanbridge.ai.speaker.SpeakerModels
 import com.fersaiyan.cyanbridge.ai.speaker.VoiceProfile
 import com.fersaiyan.cyanbridge.ui.voiceprofile.VoiceEnrollmentDestination
+import com.fersaiyan.cyanbridge.shared.accessibility.AccessibleMode
 import com.fersaiyan.cyanbridge.shared.accessibility.VisionAssistancePreferences
 import com.fersaiyan.cyanbridge.ui.accessibility.visionAssistancePreferences
 import com.fersaiyan.cyanbridge.shared.glasses.GlassesSyncFlow
@@ -243,6 +244,8 @@ class SettingsDestination : NavScreen(), SettingsScreenActions {
             meetingCaptureSource = meeting.source,
             questionRoutingAvailable = true,
             questionRoutingMode = QuestionRoutingPrefs.mode(this),
+            keepAiReadyAvailable = true,
+            keepAiReady = com.fersaiyan.cyanbridge.localmodels.residency.ModelResidency.settingOn(this),
             shadowRoutingAvailable = BuildConfig.DEBUG,
             voiceProfileAvailable = true,
             voiceProfileEnrolled = VoiceProfile.isEnrolled(this),
@@ -251,10 +254,11 @@ class SettingsDestination : NavScreen(), SettingsScreenActions {
             voiceModelDownloadSize = SpeakerModels.preferred(this).takeIf {
                 VoiceProfile.isEnrolled(this) && SpeakerModelStore.isDownloadable(it) &&
                     !SpeakerModelStore.isInstalled(this, it) && !SpeakerModelDownloads.isRunning
-            }?.let { android.text.format.Formatter.formatShortFileSize(this, it.sizeBytes) },
+            }?.let { android.text.format.Formatter.formatShortFileSize(this, it.totalBytes) },
             visionAssistanceEnabled = VisionAssistancePreferences.isEnabled(visionAssistancePreferences()),
             mediaSyncFlowAvailable = true,
             mediaSyncFlow = AppPrefs.Main.mediaSyncFlow[this],
+            glassesControlsAvailable = true,
         )
     }
 
@@ -263,8 +267,13 @@ class SettingsDestination : NavScreen(), SettingsScreenActions {
         settingsUiState = settingsUiState.copy(mediaSyncFlow = flow)
     }
 
+    override fun setKeepAiReady(enabled: Boolean) {
+        com.fersaiyan.cyanbridge.localmodels.residency.ModelResidency.setEnabled(this, enabled)
+        settingsUiState = settingsUiState.copy(keepAiReady = enabled)
+    }
+
     override fun setVisionAssistanceEnabled(enabled: Boolean) {
-        VisionAssistancePreferences.setEnabled(visionAssistancePreferences(), enabled)
+        AccessibleMode.setEnabled(enabled)
         settingsUiState = settingsUiState.copy(visionAssistanceEnabled = enabled)
     }
 
@@ -329,6 +338,10 @@ class SettingsDestination : NavScreen(), SettingsScreenActions {
         startActivity(AppRoute.APPEARANCE.intent(this))
     }
 
+    override fun openGlassesControls() {
+        startActivity(AppRoute.GLASSES_CONTROLS.intent(this))
+    }
+
     override fun openAppLanguageSelection() {
         val languages = AppLanguage.entries
         val selected = AppLanguagePreferences.selected(this)
@@ -379,6 +392,12 @@ class SettingsDestination : NavScreen(), SettingsScreenActions {
     }
 
     override fun setProviderType(type: AgentProviderType) {
+        // Pro needs an active plan: show its benefits instead of saving a Pro choice that cannot answer. A purchase
+        // switches the provider to Pro (ProSubscriptionRoutingPolicy.applyAfterActivation).
+        if (type == AgentProviderType.PRO_SUBSCRIPTION && !ProSubscriptionPrefs.isActiveLocally(this)) {
+            startActivity(AppRoute.PRO_SUBSCRIPTION.intent(this))
+            return
+        }
         AutomationPrefs.setProviderType(this, type)
         syncAgentProviderToAiProvider(type)
         if (type != AgentProviderType.LOCAL_AGENT) {

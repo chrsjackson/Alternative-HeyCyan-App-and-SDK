@@ -78,18 +78,23 @@ fun ProSubscriptionSettingsScreen(
     onEarlyAccessDevicesChange: (Boolean) -> Unit,
     onBackupFrequencyChange: (Int) -> Unit,
     onSupportChannelChange: (Int) -> Unit,
+    /** The Non-live model picker (stored as the requests model). */
     onRequestsModelChange: (String) -> Unit,
-    onQuestionsModelChange: (String) -> Unit,
-    onTasksModelChange: (String) -> Unit,
+    onLiveModeChange: (String) -> Unit,
     onSystemPromptChange: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
     onBack: () -> Unit,
-    /** The Live mode picked in the Questions model list; null hides the mode lines. */
-    liveEconomy: Boolean? = null,
-    liveModeLabel: String? = null,
+    onMemoryForCloudChange: (Boolean) -> Unit = {},
+    /** The current Live mode's description for the Gemini Live card; null hides it. */
     liveModeDescription: String? = null,
     customization: GlassesCustomizationUiState? = null,
     customizationActions: GlassesCustomizationActions? = null,
+    /** False hides "Change plan" (a host that may not sell, e.g. iOS with web checkout off). */
+    showChangePlan: Boolean = true,
+    /** False hides the Gemini Live card (hosts without Live). */
+    showGeminiLive: Boolean = true,
+    /** Shows "Sign out on this device" in the Account card. */
+    onSignOut: (() -> Unit)? = null,
 ) {
     var showChangePlanDialog by remember { mutableStateOf(false) }
     var showCancelDialog by remember { mutableStateOf(false) }
@@ -124,7 +129,7 @@ fun ProSubscriptionSettingsScreen(
                         FilledTonalButton(onClick = onRefreshPlan, modifier = Modifier.weight(1f), shapes = ButtonDefaults.shapes()) {
                             Text(stringResource(Res.string.pro_refresh))
                         }
-                        Button(onClick = { showChangePlanDialog = true }, modifier = Modifier.weight(1f), shapes = ButtonDefaults.shapes()) {
+                        if (showChangePlan) Button(onClick = { showChangePlanDialog = true }, modifier = Modifier.weight(1f), shapes = ButtonDefaults.shapes()) {
                             Text(stringResource(Res.string.pro_change_plan))
                         }
                     }
@@ -144,6 +149,11 @@ fun ProSubscriptionSettingsScreen(
                     Text(state.accountToken, style = MaterialTheme.typography.bodySmall)
                     Text(state.accountSubscription, style = MaterialTheme.typography.bodySmall)
                      OutlinedButton(onClick = onRefreshAccount, modifier = Modifier.fillMaxWidth(), shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.pro_refresh_account)) }
+                    if (onSignOut != null) {
+                        TextButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth().testTag("pro_sign_out"), shapes = ButtonDefaults.shapes()) {
+                            Text("Sign out on this device")
+                        }
+                    }
                 }
             }
             if (customization != null && customizationActions != null) {
@@ -151,14 +161,20 @@ fun ProSubscriptionSettingsScreen(
             }
             item {
                  ProSettingsCard(stringResource(Res.string.pro_model_routing)) {
-                     ModelChoice(stringResource(Res.string.pro_requests), state.requestsModel, state.modelOptions, onRequestsModelChange)
-                     ModelChoice(
-                         stringResource(Res.string.pro_questions),
-                         state.questionsModel,
-                         state.questionsModelOptions.ifEmpty { state.modelOptions },
-                         onQuestionsModelChange,
-                     )
-                     ModelChoice(stringResource(Res.string.pro_tasks), state.tasksModel, state.modelOptions, onTasksModelChange)
+                    if (state.liveModeOptions.isNotEmpty()) {
+                        ModelChoice(stringResource(Res.string.pro_live_mode_choice), state.liveMode, state.liveModeOptions, onLiveModeChange)
+                    }
+                    ModelChoice(stringResource(Res.string.pro_non_live_model), state.requestsModel, state.modelOptions, onRequestsModelChange)
+                    Text(
+                        state.modelPickerNote.ifBlank { stringResource(Res.string.pro_model_picker_note) },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        stringResource(Res.string.pro_two_choice_scope),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = state.systemPrompt,
                         onValueChange = onSystemPromptChange,
@@ -169,6 +185,12 @@ fun ProSubscriptionSettingsScreen(
                     TextButton(onClick = onResetSystemPrompt, shapes = ButtonDefaults.shapes()) {
                         Text(stringResource(Res.string.pro_reset_system_prompt))
                     }
+                    ToggleSetting(stringResource(Res.string.pro_memory_for_cloud), state.memoryForCloud, onMemoryForCloudChange)
+                    Text(
+                        stringResource(Res.string.pro_memory_for_cloud_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     ActionButtons(
                          primaryLabel = stringResource(Res.string.pro_refresh_models),
                         onPrimary = onRefreshModels,
@@ -224,27 +246,13 @@ fun ProSubscriptionSettingsScreen(
                      OutlinedButton(onClick = onJoinBeta, modifier = Modifier.fillMaxWidth(), shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.pro_signup_beta)) }
                 }
             }
-            item {
+            if (showGeminiLive) item {
                  ProSettingsCard(stringResource(Res.string.pro_gemini_live_title)) {
-                    if (liveEconomy != null) {
-                        Text(
-                            liveModeLabel ?: if (liveEconomy) {
-                                stringResource(Res.string.pro_live_economy)
-                            } else {
-                                stringResource(Res.string.pro_live_private)
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            liveModeDescription ?: if (liveEconomy) {
-                                stringResource(Res.string.pro_live_economy_description)
-                            } else {
-                                stringResource(Res.string.pro_live_private_description)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Text(stringResource(Res.string.pro_live_mode_scope), style = MaterialTheme.typography.bodySmall)
+                    if (state.liveMode.isNotBlank()) {
+                        Text(state.liveMode, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        liveModeDescription?.takeIf { it.isNotBlank() }?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                     Text(
                          stringResource(Res.string.pro_gemini_live_description),
@@ -451,19 +459,19 @@ private fun ChoiceChips(
 @OptIn(ExperimentalResourceApi::class)
 @Composable
 private fun ModelChoice(
-    label: String,
+    title: String,
     value: String,
     options: List<String>,
     onSelected: (String) -> Unit,
 ) {
     var showChoices by remember { mutableStateOf(false) }
     TextButton(onClick = { showChoices = true }, modifier = Modifier.fillMaxWidth(), shapes = ButtonDefaults.shapes()) {
-         Text(stringResource(Res.string.pro_model_title, label) + ": " + value.ifBlank { stringResource(Res.string.pro_select_model) })
+         Text(title + ": " + value.ifBlank { stringResource(Res.string.pro_select_model) })
     }
     if (showChoices) {
         AlertDialog(
             onDismissRequest = { showChoices = false },
-             title = { Text(stringResource(Res.string.pro_model_title, label)) },
+             title = { Text(title) },
             text = {
                 LazyColumn {
                     options.forEach { option ->

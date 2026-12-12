@@ -31,6 +31,7 @@ class MyBluetoothReceiver : QCBluetoothCallbackCloneReceiver() {
                 DeviceManager.getInstance().deviceName = deviceName
             }
         }else{
+            com.fersaiyan.cyanbridge.glasses.GlassesLinkState.report(com.fersaiyan.cyanbridge.glasses.GlassesLinkState.Source.HEYCYAN, false)
             EventBus.getDefault().post(BluetoothEvent(false))
         }
     }
@@ -42,6 +43,7 @@ class MyBluetoothReceiver : QCBluetoothCallbackCloneReceiver() {
         // Must receive a callback before other instructions can be issued
         // eg. set time, sync settings, etc.
         EventBus.getDefault().post(BluetoothEvent(true))
+        com.fersaiyan.cyanbridge.glasses.GlassesLinkState.report(com.fersaiyan.cyanbridge.glasses.GlassesLinkState.Source.HEYCYAN, true)
         Log.e("onServiceDiscovered","---onServiceDiscovered")
         BleOperateManager.getInstance().isReady=true
     }
@@ -78,6 +80,7 @@ class MyBluetoothReceiver : QCBluetoothCallbackCloneReceiver() {
                     Log.e("rom----", version)
                     // rom version
                     MyApplication.getInstance().firmwareVersion = version
+                    com.fersaiyan.cyanbridge.devices.DeviceProfileStore.onHeyCyanFirmwareVersion(MyApplication.getInstance(), version)
                 }
                 Constants.CHAR_HW_REVISION.toString() -> {
                     // hardware version

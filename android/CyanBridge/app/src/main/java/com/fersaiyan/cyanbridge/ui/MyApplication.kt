@@ -63,6 +63,8 @@ class MyApplication : Application(){
         application = this
         instance = this
         CONTEXT = applicationContext
+        // Which curated LiteRT-LM packages this build can run (Qwen3.5 needs 0.20.0+).
+        com.fersaiyan.cyanbridge.localmodels.catalog.LocalModelCatalogRepository.liteRtLmVersion = com.fersaiyan.cyanbridge.BuildConfig.LITERT_LM_VERSION
         if (isLocalModelBenchmarkWorkerProcess()) return
         // Support reports: keep a crash's stack and recent events (chains to the existing handler).
         com.fersaiyan.cyanbridge.diagnostics.CrashRecorder.install(this)
@@ -71,7 +73,15 @@ class MyApplication : Application(){
             mapOf("family" to DeviceProfileStore.selectedClass(this).name),
         )
         AppLanguagePreferences.applyStoredLocale(this)
+        // 2.6.0: a saved Pro choice without a plan becomes Local, before anything routes a request.
+        com.fersaiyan.cyanbridge.agent.LocalFirstMigration.runOnce(this)
         ProductAnalyticsLifecycle.register(this)
+        // Test flag (perf/model-residency, off by default): keep the local model loaded while a question is likely.
+        com.fersaiyan.cyanbridge.localmodels.residency.ModelResidency.install(this)
+        // A preparation deferred because another model was loaded runs once that one is unloaded (app visible).
+        com.fersaiyan.cyanbridge.localmodels.session.LocalChatSessionManager.modelUnloadedListener = {
+            com.fersaiyan.cyanbridge.localmodels.readiness.LocalModelReadinessMonitor.onModelUnloaded(this)
+        }
         initBle()
 
         // Keep the BLE control channel connected while the app process is alive.

@@ -95,6 +95,10 @@ internal class DashboardController(
     /** The shared controller logged it; Android shows nothing more. */
     override fun onActionUnavailable(action: GlassesDashboardAction) = Unit
 
+    override fun openControlsGuide() {
+        activity.startActivity(AppRoute.GLASSES_CONTROLS.intent(activity))
+    }
+
     override fun navigate(destination: AppDestination) = navigator.navigateToDestination(destination)
 
     override val meetingTimerLastIndex: Int get() = meetingCaptureUi.meetingTimerOptions.lastIndex
@@ -136,6 +140,10 @@ internal class DashboardController(
 
     override fun askImageQuestion() {
         binding.btnTestHijackImage.performClick()
+    }
+
+    override fun startGeminiLive() {
+        com.fersaiyan.cyanbridge.ai.questions.GlassesQuestions.get(activity).startLiveNow()
     }
 
     override fun openExternalImageAutomationDiagnostics() {

@@ -10,15 +10,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fersaiyan.cyanbridge.R
+import com.fersaiyan.cyanbridge.ai.questions.SpokenSystemTurnPrimer
+import com.fersaiyan.cyanbridge.plugins.PluginVoiceCommands
 import com.fersaiyan.cyanbridge.media.autocapture.AutoAudioCaptureService
-import com.fersaiyan.cyanbridge.plugins.errandbrain.ErrandBrainService
-import com.fersaiyan.cyanbridge.plugins.errandbrain.ErrandBrainStore
+import com.fersaiyan.cyanbridge.plugins.errandbrain.RemindMe
 import com.fersaiyan.cyanbridge.plugins.handsfreetranslator.HandsFreeTranslatorService
 import com.fersaiyan.cyanbridge.plugins.handsfreetranslator.HandsFreeTranslatorStore
 import com.fersaiyan.cyanbridge.plugins.livecaptionrelay.LiveCaptionRelayService
 import com.fersaiyan.cyanbridge.plugins.livecaptionrelay.LiveCaptionRelayStore
-import com.fersaiyan.cyanbridge.plugins.meetingsparknotes.MeetingSparkNotesService
-import com.fersaiyan.cyanbridge.plugins.meetingsparknotes.MeetingSparkNotesStore
+import com.fersaiyan.cyanbridge.plugins.meetingsparknotes.MeetingNotesWorker
 import com.fersaiyan.cyanbridge.plugins.walkingaid.WalkingAidService
 import com.fersaiyan.cyanbridge.shared.platform.PlatformPreferences
 import com.fersaiyan.cyanbridge.shared.plugins.NativePluginIds
@@ -32,23 +32,27 @@ internal class AndroidNativePluginHost(private val context: Context) : NativePlu
     override fun stopPlugin(pluginId: String) {
         when (pluginId) {
             NativePluginIds.WALKING_AID -> WalkingAidService.stop(context)
-            NativePluginIds.MEETING_SPARK_NOTES -> MeetingSparkNotesService.deactivate(context)
+            NativePluginIds.MEETING_SPARK_NOTES -> MeetingNotesWorker.cancelQueued(context)
             NativePluginIds.LIVE_CAPTION_RELAY -> LiveCaptionRelayService.stop(context)
             NativePluginIds.HANDS_FREE_TRANSLATOR -> HandsFreeTranslatorService.stop(context)
-            NativePluginIds.ERRAND_BRAIN -> ErrandBrainService.stop(context)
             NativePluginIds.AUTO_AUDIO -> AutoAudioCaptureService.stop(context)
         }
     }
 
     override fun clearHistory(pluginId: String) {
         when (pluginId) {
-            NativePluginIds.MEETING_SPARK_NOTES -> MeetingSparkNotesStore().clear(context)
             NativePluginIds.LIVE_CAPTION_RELAY -> LiveCaptionRelayStore().clear(context)
             NativePluginIds.HANDS_FREE_TRANSLATOR -> HandsFreeTranslatorStore().clear(context)
-            NativePluginIds.ERRAND_BRAIN -> ErrandBrainStore().clear(context)
+            NativePluginIds.ERRAND_BRAIN -> RemindMe.clear(context)
             else -> return
         }
         Toast.makeText(context, context.getString(R.string.compose_history_cleared), Toast.LENGTH_SHORT).show()
+    }
+
+    override fun pluginSwitched(pluginId: String, enabled: Boolean) {
+        if (pluginId in PluginVoiceCommands.TAGGED_PLUGIN_IDS) {
+            SpokenSystemTurnPrimer.onSetupMaybeChanged(context, "$pluginId ${if (enabled) "on" else "off"} (settings)")
+        }
     }
 }
 

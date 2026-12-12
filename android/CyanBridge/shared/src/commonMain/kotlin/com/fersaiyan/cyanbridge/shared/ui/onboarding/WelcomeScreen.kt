@@ -1,5 +1,7 @@
 package com.fersaiyan.cyanbridge.shared.ui.onboarding
 
+import com.fersaiyan.cyanbridge.shared.ui.ascii.ParrotWelcomeScene
+import com.fersaiyan.cyanbridge.shared.ui.ascii.AsciiAnimation
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -14,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.fersaiyan.cyanbridge.shared.generated.resources.*
+import com.fersaiyan.cyanbridge.shared.ui.localizedLanguageLabel
 import com.fersaiyan.cyanbridge.shared.icons.AppIcon
 import com.fersaiyan.cyanbridge.shared.icons.imageVector
 import org.jetbrains.compose.resources.ExperimentalResourceApi
@@ -62,7 +65,7 @@ fun WelcomeScreen(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                selectedLanguage?.label ?: stringResource(Res.string.onboarding_language_title),
+                                selectedLanguage?.label?.let { localizedLanguageLabel(it) } ?: stringResource(Res.string.onboarding_language_title),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -75,17 +78,15 @@ fun WelcomeScreen(
                     }
                     DropdownMenu(languageMenuOpen, { languageMenuOpen = false }) {
                         languageOptions.forEach { option ->
-                            DropdownMenuItem({ Text(option.label) }, { onLanguageSelected(option); languageMenuOpen = false })
+                            DropdownMenuItem({ Text(localizedLanguageLabel(option.label)) }, { onLanguageSelected(option); languageMenuOpen = false })
                         }
                     }
                 }
                 }
             }
             Spacer(Modifier.height(28.dp))
-            Box(
-                Modifier.size(116.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) { Icon(AppIcon.Glasses.imageVector(), null, Modifier.size(70.dp), tint = MaterialTheme.colorScheme.primary) }
+            // The CyanBridge parrot in halftone dots: decodes in, blinks, puts its shades on (decorative).
+            AsciiAnimation(ParrotWelcomeScene, Modifier.widthIn(max = 260.dp).fillMaxWidth(0.78f))
             Spacer(Modifier.height(24.dp))
             Text(stringResource(Res.string.onboarding_welcome_title), style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)

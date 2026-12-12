@@ -1,6 +1,7 @@
 package com.fersaiyan.cyanbridge.shared.devices.firmware
 
 import com.fersaiyan.cyanbridge.shared.customization.CustomizationFamily
+import com.fersaiyan.cyanbridge.shared.devices.GlassesIdentity
 
 /** Where an EyeVue/TuneBuds firmware image came from. */
 enum class FirmwareOrigin {
@@ -22,6 +23,8 @@ data class FamilyGlassesFirmware(
     /** As the vendor shows it (`1.3.6`, `0.1.0.6`); null when unknown. */
     val firmwareVersion: String?,
     val batteryPercent: Int? = null,
+    /** What the glasses reported about their model and camera chip; null when not read. */
+    val identity: GlassesIdentity? = null,
 )
 
 /** An image about to be installed, with what its source says about it. */
@@ -67,14 +70,11 @@ data class KnownFirmwareImage(val modelCode: String, val version: String, val si
 
 object FamilyFirmwareRules {
     /**
-     * The battery the glasses need before an update. EyeVue: the vendor app's own check
-     * (`EyevueOtaActivity`: below 50% it refuses a non-mandatory update). TuneBuds: no vendor
-     * threshold is known, so the EyeVue value is used.
+     * The battery the glasses need before an update: [FirmwareBatteryRule.MIN_PERCENT] for every family (EyeVue's
+     * vendor app uses the same 50%; HeyCyan updates check it in the HeyCyan OTA path).
      */
-    fun minBatteryPercent(family: CustomizationFamily): Int = when (family) {
-        CustomizationFamily.EYEVUE, CustomizationFamily.TUNEBUDS -> 50
-        CustomizationFamily.HEYCYAN -> 0
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun minBatteryPercent(family: CustomizationFamily): Int = FirmwareBatteryRule.MIN_PERCENT
 
     /** Whether the family's vendor update server is used for "Update to the latest official firmware". */
     fun hasOfficialUpdates(family: CustomizationFamily): Boolean = family == CustomizationFamily.EYEVUE
@@ -102,7 +102,7 @@ object FamilyFirmwareRules {
     }
 
     /**
-     * Checks [candidate] against the connected [glasses]: the available integrity metadata, the
+     * Checks [candidate] against the connected [glasses]: the container's own integrity, the
      * family and model it was built for, and the base version a bundle names.
      */
     fun check(candidate: FirmwareCandidate, glasses: FamilyGlassesFirmware): FirmwareCheck {
@@ -134,31 +134,23 @@ object FamilyFirmwareRules {
         if (!candidate.fileName.endsWith(".ufw", ignoreCase = true)) {
             return FirmwareCheck.Refused("EyeVue firmware is a .ufw file (or the .zip from the CyanBridge email).")
         }
+        val inspection = EyevueUfw.inspect(candidate.image)
+        val known = knownEyevueImages.firstOrNull { it.sha256.equals(candidate.sha256, ignoreCase = true) }
+        val fileModel = inspection.modelCode ?: known?.modelCode
         val glassesModel = glasses.modelCode?.let(::normalizeModel)
-        if (glassesModel.isNullOrEmpty()) {
+        if (glassesModel == null) {
             return FirmwareCheck.Refused("The glasses did not report their model. Reconnect them and try again.")
         }
-        val known = knownEyevueImages.firstOrNull { it.sha256.equals(candidate.sha256, ignoreCase = true) }
-        if (known != null) {
-            if (candidate.image.size.toLong() != known.size) {
-                return FirmwareCheck.Refused("The firmware file size does not match the verified image.")
-            }
-            if (normalizeModel(known.modelCode) != glassesModel) {
-                return FirmwareCheck.Refused("This firmware is for EyeVue model ${known.modelCode}, but these glasses are $glassesModel.")
-            }
-        } else {
-            // Bundle loading checks the manifest's SHA-256; check() matches its base version.
-            if (candidate.origin != FirmwareOrigin.BUNDLE || candidate.baseFirmwareVersion.isNullOrBlank()) {
+        when {
+            fileModel != null && normalizeModel(fileModel) != glassesModel ->
+                return FirmwareCheck.Refused("This firmware is for EyeVue model $fileModel, but these glasses are $glassesModel.")
+            // A custom bundle was built for this customer's glasses from their own base firmware.
+            fileModel == null && candidate.origin != FirmwareOrigin.BUNDLE ->
                 return FirmwareCheck.Refused(
-                    "CyanBridge cannot confirm which EyeVue model this file is for. Install the .zip from the CyanBridge firmware email instead.",
+                    "CyanBridge cannot confirm which EyeVue model this file is for, so it will not install it on $glassesModel.",
                 )
-            }
-            val raw = candidate.image
-            if (raw.size < 0x2440 || raw.copyOfRange(raw.size - 16, raw.size - 11).decodeToString() != "JLUFW") {
-                return FirmwareCheck.Refused("The EyeVue firmware file is incomplete.")
-            }
         }
-        val target = known?.version ?: candidate.targetVersion
+        val target = candidate.targetVersion ?: known?.version
         return FirmwareCheck.Accepted(target, notNewer = isNotNewer(target, glasses.firmwareVersion))
     }
 

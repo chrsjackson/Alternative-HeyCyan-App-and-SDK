@@ -12,15 +12,35 @@ import java.nio.ByteOrder
 object LiteRtNpuModelFactory {
     const val AVAILABLE = true
 
-    fun open(context: Context, modelPath: String): LiteRtNpuModel {
+    /**
+     * [vote]: the Hexagon clock vote (Qualcomm only). Leave it at [NpuVotePolicy.APP]: the dispatch library keeps the
+     * vote of the first NPU model opened in the process for the life of the process (see [NpuVotePolicy]), so a
+     * different vote here would only take effect when this model happens to open first. Default vote vs high
+     * performance: Parakeet encoder on the S24 Ultra 154-205 vs 34 ms per 5 s window (Device Run 2026-12-01).
+     */
+    fun open(context: Context, modelPath: String, vote: NpuVote = NpuVotePolicy.APP): LiteRtNpuModel {
+        val status = LiteRtNpuSupport.status(context)
         val env = Environment.create(
             mapOf(
-                Environment.Option.DispatchLibraryDir to
-                    LiteRtNpuSupport.dispatchDir(context, LiteRtNpuSupport.status(context)),
+                Environment.Option.DispatchLibraryDir to LiteRtNpuSupport.dispatchDir(context, status),
             ),
         )
+        val options = CompiledModel.Options(Accelerator.NPU).apply {
+            NpuVotePolicy.requested(status.vendor, vote)?.let { requested ->
+                qualcommOptions = CompiledModel.QualcommOptions(
+                    // Info (the default) logs every graph execution; that slowed LiteRT-LM's Gemma decode when these
+                    // options were the ones the dispatch library kept.
+                    logLevel = CompiledModel.QualcommOptions.LogLevel.OFF,
+                    htpPerformanceMode = when (requested) {
+                        NpuVote.BURST -> CompiledModel.QualcommOptions.HtpPerformanceMode.BURST
+                        NpuVote.HIGH_PERFORMANCE -> CompiledModel.QualcommOptions.HtpPerformanceMode.HIGH_PERFORMANCE
+                        NpuVote.DEFAULT -> CompiledModel.QualcommOptions.HtpPerformanceMode.DEFAULT
+                    },
+                )
+            }
+        }
         val model = try {
-            CompiledModel.create(modelPath, CompiledModel.Options(Accelerator.NPU), env)
+            CompiledModel.create(modelPath, options, env)
         } catch (error: Exception) {
             env.close()
             throw error

@@ -1,5 +1,11 @@
 package com.fersaiyan.cyanbridge.shared.ui.onboarding
 
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.rememberUpdatedState
+import com.fersaiyan.cyanbridge.shared.ui.ascii.VoiceScene
+import com.fersaiyan.cyanbridge.shared.ui.ascii.AsciiGround
+import com.fersaiyan.cyanbridge.shared.ui.ascii.AsciiAnimation
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -69,6 +75,8 @@ data class VoiceEnrollmentUiState(
     val message: VoiceEnrollmentMessage? = null,
     /** Platform error text shown with [VoiceEnrollmentMessage.ERROR]. */
     val errorDetail: String? = null,
+    /** Android: questions sent to Tasker or the phone assistant are not checked; said under the description. */
+    val unfilteredRoutesNote: Boolean = false,
 )
 
 const val VOICE_ENROLLMENT_PHRASE_COUNT = 3
@@ -126,7 +134,18 @@ fun VoiceEnrollmentScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (!compact) {
-                    VoiceShape(phase = state.phase, level = level, size = 136.dp, modifier = Modifier.padding(top = 8.dp))
+                    if (state.phase == VoiceEnrollmentPhase.DONE) {
+                        VoiceShape(phase = state.phase, level = level, size = 136.dp, modifier = Modifier.padding(top = 8.dp))
+                    } else {
+                        // The voice wave: follows the microphone while listening, idles softly otherwise (decorative).
+                        val waveLevel = rememberUpdatedState(if (state.phase == VoiceEnrollmentPhase.LISTENING) level else -1f)
+                        AsciiAnimation(
+                            VoiceScene,
+                            Modifier.padding(top = 8.dp).widthIn(max = 320.dp).fillMaxWidth(),
+                            ground = AsciiGround.Background,
+                            level = { waveLevel.value },
+                        )
+                    }
                     Spacer(Modifier.height(16.dp))
                 }
                 Text(stringResource(Res.string.voice_enroll_title), style = MaterialTheme.typography.headlineMedium,
@@ -134,6 +153,11 @@ fun VoiceEnrollmentScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(Res.string.voice_enroll_desc), style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                if (state.unfilteredRoutesNote) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(Res.string.settings_voice_filter_unfiltered), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                }
                 if (!done) {
                     Spacer(Modifier.height(16.dp))
                     PhraseIndicators(state, onSelectPhrase)

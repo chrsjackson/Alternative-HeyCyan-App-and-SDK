@@ -15,14 +15,17 @@ import com.fersaiyan.cyanbridge.localmodels.engine.SessionTurn
 import com.fersaiyan.cyanbridge.localmodels.engine.SessionUnavailableException
 import com.fersaiyan.cyanbridge.localmodels.provider.LocalModelsProvider
 import com.fersaiyan.cyanbridge.localmodels.session.LocalChatSessionManager
+import com.fersaiyan.cyanbridge.plugins.PluginVoiceCommands
 import com.fersaiyan.cyanbridge.shared.ai.RelayTurn
 import com.fersaiyan.cyanbridge.shared.assistant.LivePhoto
+import com.fersaiyan.cyanbridge.shared.assistant.PluginCommand
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenAnswerStream
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenConversation
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenCue
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenQuestionActions
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenQuestionBrain
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenQuestionSpeech
+import com.fersaiyan.cyanbridge.shared.assistant.SpokenRoute
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenSessionTurn
 import com.fersaiyan.cyanbridge.shared.assistant.SpokenSessionUnavailableException
 import com.fersaiyan.cyanbridge.shared.assistant.WebSearchOutcome
@@ -59,6 +62,12 @@ internal class AndroidSpokenQuestionPorts(
 
     private val relay: Boolean get() = provider == AgentProviderType.PRO_SUBSCRIPTION
 
+    // Early start may prefill before the voice check only where the recording stays on the phone: the local model,
+    // not a remote OpenAI-compatible server behind the same provider, not the relay.
+    override val prefillBeforeVerdict: Boolean
+        get() = provider == AgentProviderType.LOCAL_AGENT &&
+            !com.fersaiyan.cyanbridge.localmodels.remote.RemoteOpenAiPrefs.isActive(env.context)
+
     private fun SpokenSessionTurn.engineTurn() = SessionTurn(key, continueConversation, note)
 
     override suspend fun decide(
@@ -69,7 +78,7 @@ internal class AndroidSpokenQuestionPorts(
         onToken: (String) -> Unit,
     ): String =
         if (relay) {
-            decideOnRelay(audioPath, images, session)
+            decideOnRelay(audioPath, images, session, onToken)
         } else {
             sessionCall {
                 providers.query(
@@ -91,9 +100,15 @@ internal class AndroidSpokenQuestionPorts(
     /**
      * A Pro decision turn: the route instructions in system_context (no clock, so the text stays stable), the time and
      * the photo note in turn_note, and for a follow-up the earlier turns as history plus the conversation's photo again
-     * (with a note that it is the earlier photo, so [camera] still takes a new one).
+     * (with a note that it is the earlier photo, so [camera] still takes a new one). The reply streams to [onToken]
+     * without its [heard] line, so the answer starts speaking with its first sentence.
      */
-    private suspend fun decideOnRelay(audioPath: String, images: List<String>, session: SpokenSessionTurn?): String {
+    private suspend fun decideOnRelay(
+        audioPath: String,
+        images: List<String>,
+        session: SpokenSessionTurn?,
+        onToken: (String) -> Unit,
+    ): String {
         val followUp = session?.continueConversation == true
         if (!followUp) RelayConversation.start(images.firstOrNull())
         val resent = RelayConversation.photo?.takeIf { followUp && images.isEmpty() && File(it).isFile }
@@ -101,6 +116,8 @@ internal class AndroidSpokenQuestionPorts(
             // A note the flow carries into the next turn ("You told them: …") is what was said last.
             session?.note?.takeIf { followUp && it.isNotBlank() }?.let { turns + RelayTurn(fromUser = false, text = it) } ?: turns
         }
+        val streamedRaw = StringBuilder()
+        val spoken = RelayConversation.SpokenStream(onToken)
         val reply = withContext(Dispatchers.IO) {
             providers.query(
                 userPrompt = "",
@@ -116,7 +133,16 @@ internal class AndroidSpokenQuestionPorts(
                     else -> null
                 },
                 relayHistory = history,
+                onToken = { delta ->
+                    streamedRaw.append(delta)
+                    spoken.append(delta)
+                },
             )
+        }
+        if (com.fersaiyan.cyanbridge.BuildConfig.DEBUG) {
+            // Debug builds only (it holds the question as heard): the reply's line structure, as returned and as streamed.
+            fun esc(text: CharSequence) = text.toString().replace("\n", "\\n").take(500)
+            Log.d("AIHijack", "Relay decision reply='${esc(reply)}' streamed='${esc(streamedRaw)}'")
         }
         val (answer, heard) = RelayConversation.split(reply)
         RelayConversation.record(heard, answer)
@@ -124,11 +150,21 @@ internal class AndroidSpokenQuestionPorts(
     }
 
     override fun stopGeneration() {
-        env.scope.launch(Dispatchers.IO) { LocalModelsProvider().cancelGeneration() }
+        env.scope.launch(Dispatchers.IO) {
+            // Only the question's own generation (not a chat reply or a plugin running next to it).
+            LocalModelsProvider().cancelGeneration(com.fersaiyan.cyanbridge.localmodels.provider.LocalGenerationOwner.QUESTION)
+        }
     }
 
-    override suspend fun answerRecording(audioPath: String, images: List<String>, extraInstruction: String?): String =
+    override suspend fun answerRecording(
+        audioPath: String,
+        images: List<String>,
+        extraInstruction: String?,
+        onToken: (String) -> Unit,
+    ): String =
         withContext(Dispatchers.IO) {
+            // Free cloud: the second request of the same question ([camera] photo, web results) is no new question.
+            if (relay) com.fersaiyan.cyanbridge.shared.ai.FreeCloudFollowup.markNextContinues(System.currentTimeMillis())
             providers.query(
                 userPrompt = "",
                 providerType = provider,
@@ -138,6 +174,8 @@ internal class AndroidSpokenQuestionPorts(
                 extraInstruction = extraInstruction,
                 reportReply = false,
                 relayHistory = if (relay) RelayConversation.history(excludingCurrent = true) else emptyList(),
+                // The reply streams like the decision's (a relay reply without any [heard] line).
+                onToken = if (relay) RelayConversation.SpokenStream(onToken)::append else onToken,
             ).also { answer ->
                 if (relay) {
                     RelayConversation.replaceLastAnswer(answer)
@@ -147,7 +185,7 @@ internal class AndroidSpokenQuestionPorts(
             }
         }
 
-    override suspend fun answerInSession(text: String, images: List<String>, note: String?): String =
+    override suspend fun answerInSession(text: String, images: List<String>, note: String?, onToken: (String) -> Unit): String =
         // The relay keeps no conversation: the flow answers with the recording again (answerRecording, with history).
         if (relay) {
             throw SpokenSessionUnavailableException("The relay keeps no conversation")
@@ -160,6 +198,7 @@ internal class AndroidSpokenQuestionPorts(
                     imagePaths = images,
                     session = SessionTurn(SpokenConversation.SESSION_KEY, true, note),
                     reportReply = false,
+                    onToken = onToken,
                 )
             }
         }
@@ -174,6 +213,11 @@ internal class AndroidSpokenQuestionPorts(
     override fun sessionTokens(): Int? = LocalChatSessionManager.lastSessionTokens
 
     override suspend fun takePhoto(): String? = requestPhoto().await()
+
+    /** Hybrid vision (test flag): loads the GPU vision encoder before the photo arrives. */
+    override fun photoLikely(reason: String) {
+        if (!relay) com.fersaiyan.cyanbridge.localmodels.engine.LocalVision.photoLikely(env.context, reason)
+    }
 
     override fun deletePhoto(path: String) {
         // Pro follow-ups resend the photo a [camera] reply took; RelayConversation deletes it when the conversation ends.
@@ -208,6 +252,9 @@ internal class AndroidSpokenQuestionPorts(
 
     override fun phoneTaskAvailable(): Boolean =
         !photoQuestion || LocalAgentController.unavailableReason(env.context) == null
+
+    override suspend fun runPluginCommand(route: SpokenRoute, command: PluginCommand?): String =
+        withContext(Dispatchers.Main) { PluginVoiceCommands.run(env.context, route, command) }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override fun startLive(prompt: String, photo: LivePhoto?) {
@@ -263,16 +310,17 @@ internal class AndroidSpokenQuestionPorts(
     }
 
     /**
-     * A local model's answer (spoken and photo questions) speaks phrase by phrase while it is written
-     * (StreamingSpeechSessionManager); the Pro relay returns its reply in one piece.
+     * A local model's or the Pro relay's answer (spoken and photo questions) speaks phrase by phrase while it is
+     * written (StreamingSpeechSessionManager); a relay that does not stream sends the reply in one piece.
      */
-    override fun answerStream(): SpokenAnswerStream? {
-        if (provider != AgentProviderType.LOCAL_AGENT) return null
+    override fun answerStream(afterCue: Boolean): SpokenAnswerStream? {
+        if (provider != AgentProviderType.LOCAL_AGENT && provider != AgentProviderType.PRO_SUBSCRIPTION) return null
         val streaming = speaker.streaming
         val spoken = CompletableDeferred<Unit>()
         speaker.answerPlayback(true)
         val session = streaming.startNewSession(
             languageTag = ImageQuestionPreferences.get(env.context).appLanguageTag,
+            afterCurrentSpeech = afterCue,
             onSpeechCompleted = {
                 speaker.answerPlayback(false)
                 spoken.complete(Unit)

@@ -287,6 +287,29 @@ class GlassesRtspRelayTest {
     }
 
     @Test(timeout = 10_000)
+    fun mediaSentBeforeThePlayReplyIsNotReadAsTheReply() {
+        // EyeVue (Novatek nvtrtspd) sends RTCP and RTP before "RTSP/1.0 200 OK" for PLAY.
+        FakeGlasses(mediaBeforePlayReply = true).use { glasses ->
+            val logs = CopyOnWriteArrayList<String>()
+            val relay = GlassesRtspRelay("127.0.0.1", glasses.port, listenPort = 0, log = { logs.add(it) })
+            val port = relay.start()
+            try {
+                TestViewer(port).use { viewer ->
+                    viewer.describe()
+                    viewer.setup(1, "RTP/AVP/TCP;unicast;interleaved=0-1")
+                    viewer.play() // Must be a complete RTSP reply.
+                    assertFrame(viewer, 1, RTCP_SR)
+                    assertFrame(viewer, 0, FIRST_FRAME)
+                    glasses.emit(0, FIRST_FRAME)
+                    assertFrame(viewer, 0, FIRST_FRAME)
+                    assertEquals(1, glasses.connections.get())
+                    assertTrue(logs.any { it.startsWith("glasses PLAY: RTSP/1.0 200 OK") })
+                }
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test(timeout = 10_000)
     fun trackControlsJoinABaseWithoutTrailingSlashAsAPathSegment() {
         // EyeVue T-series: DESCRIBE rtsp://host/h264 with no Content-Base and a=control:track1.
         FakeGlasses(sendContentBase = false, setupPathPrefix = "/h264/").use { glasses ->
@@ -301,6 +324,55 @@ class GlassesRtspRelayTest {
                     listOf("SETUP rtsp://127.0.0.1:${glasses.port}/h264/track1 RTSP/1.0", "SETUP rtsp://127.0.0.1:${glasses.port}/h264/track2 RTSP/1.0"),
                     glasses.requests.filter { it.firstLine.startsWith("SETUP ") }.map { it.firstLine },
                 )
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun videoOnlyNeverSetsUpTheGlassesAudioTrack() {
+        FakeGlasses().use { glasses ->
+            val relay = GlassesRtspRelay("127.0.0.1", glasses.port, listenPort = 0, videoOnly = true)
+            val port = relay.start()
+            try {
+                TestViewer(port).use { viewer ->
+                    val sdp = String(viewer.command("DESCRIBE").body)
+                    assertTrue(sdp.contains("m=video"))
+                    assertFalse(sdp.contains("m=audio"))
+                    assertFalse(sdp.contains("track2"))
+                    viewer.setup(1, "RTP/AVP/TCP;unicast;interleaved=0-1")
+                    viewer.play()
+                    glasses.emit(0, FIRST_FRAME)
+                    assertFrame(viewer, 0, FIRST_FRAME)
+                    val setups = glasses.requests.filter { it.firstLine.startsWith("SETUP ") }
+                    assertEquals(1, setups.size)
+                    assertTrue(setups.single().firstLine.contains("track1"))
+                }
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun udpUpstreamIsRelayedToInterleavedViewers() {
+        FakeGlasses().use { glasses ->
+            val logs = CopyOnWriteArrayList<String>()
+            val relay = GlassesRtspRelay("127.0.0.1", glasses.port, listenPort = 0, videoOnly = true,
+                preferUdp = true, log = { logs.add(it) })
+            val port = relay.start()
+            try {
+                TestViewer(port).use { viewer ->
+                    viewer.command("DESCRIBE")
+                    viewer.setup(1, "RTP/AVP/TCP;unicast;interleaved=0-1")
+                    viewer.play()
+                    val setup = glasses.requests.single { it.firstLine.startsWith("SETUP ") }
+                    val transport = setup.header("Transport").orEmpty()
+                    assertTrue(transport, transport.startsWith("RTP/AVP;unicast;client_port="))
+                    val rtpPort = Regex("client_port=(\\d+)-(\\d+)").find(transport)!!.groupValues[1].toInt()
+                    DatagramSocket().use { glassesUdp ->
+                        glassesUdp.send(DatagramPacket(FIRST_FRAME, FIRST_FRAME.size, InetAddress.getByName("127.0.0.1"), rtpPort))
+                    }
+                    assertFrame(viewer, 0, FIRST_FRAME)
+                    assertTrue(logs.any { it.startsWith("glasses video over UDP") })
+                }
             } finally { relay.stop() }
         }
     }
@@ -356,6 +428,7 @@ class GlassesRtspRelayTest {
         private val blockDescribe: Boolean = false,
         private val emitOnPlay: Boolean = false,
         private val heycyan: Boolean = false,
+        private val mediaBeforePlayReply: Boolean = false,
         private val sendContentBase: Boolean = true,
         /** When set, SETUP answers 404 unless its URL path starts with this. */
         private val setupPathPrefix: String? = null,
@@ -395,6 +468,7 @@ class GlassesRtspRelayTest {
                         }
                         "PLAY", "GET_PARAMETER" -> headers += "Session: glasses"
                     }
+                    if (method == "PLAY" && mediaBeforePlayReply) { emit(1, RTCP_SR); emit(0, FIRST_FRAME) }
                     val response = RtspMessage(listOf(status) + headers + "Content-Length: ${body.size}", body)
                     synchronized(outputLock) { socket.getOutputStream().apply { write(response.bytes()); flush() } }
                     if (method == "PLAY" && emitOnPlay) emit(0, FIRST_FRAME)
@@ -412,6 +486,9 @@ class GlassesRtspRelayTest {
     }
 
     companion object {
+        // RTCP sender report + SDES CNAME "unknown host", as seen from real EyeVue glasses.
+        private val RTCP_SR = byteArrayOf(0x80.toByte(), 200.toByte(), 0, 6, 0, 0, 0x26, 0xFE.toByte()) +
+            ByteArray(20) + "unknown host".toByteArray()
         private val FIRST_FRAME = byteArrayOf(0x80.toByte(), 96, 0, 1, 0, 0, 0, 20, 0, 0, 0, 1, 0x65)
         private val SDP = listOf(
             "v=0", "o=- 1 1 IN IP4 0.0.0.0", "s=Nvt RTSP", "t=0 0", "a=control:*",

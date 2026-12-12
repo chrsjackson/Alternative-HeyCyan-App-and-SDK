@@ -20,7 +20,7 @@ import platform.Foundation.NSFileSystemFreeSize
 import platform.Foundation.NSHomeDirectory
 import platform.Foundation.NSNumber
 import platform.Foundation.NSProcessInfo
-import kotlin.math.abs
+import com.fersaiyan.cyanbridge.localmodels.device.RamTier
 import kotlin.math.roundToInt
 
 /**
@@ -29,8 +29,24 @@ import kotlin.math.roundToInt
  * to 4B-parameter ones for 6–8 GB iPhones.
  */
 internal object IosModelCatalog {
+    /**
+     * The LiteRT-LM runtime the app links (ios/LocalModels/Frameworks/CLiteRTLM.version): which curated packages this
+     * build can run (Qwen3.5 needs 0.20.0+). Android sets the same value at startup (MyApplication).
+     */
+    const val LITERT_LM_VERSION = "0.20.0"
+
+    /** Sets [LocalModelCatalogRepository.liteRtLmVersion] (onboarding's starter choice reads it too). */
+    fun registerRuntimeVersion() {
+        if (LocalModelCatalogRepository.liteRtLmVersion == null) LocalModelCatalogRepository.liteRtLmVersion = LITERT_LM_VERSION
+    }
+
+    /**
+     * Android's available list (version-gated, so a package another one replaces is hidden), minus NPU-only packages,
+     * then more phone-sized models.
+     */
     val curated: List<LocalModelCatalogEntry> by lazy {
-        LocalModelCatalogRepository.curatedModels.filter { it.enabled && !it.npuOnly && !it.comingSoon } + extraModels
+        registerRuntimeVersion()
+        LocalModelCatalogRepository.availableModels.filter { it.enabled && !it.npuOnly && !it.comingSoon } + extraModels
     }
 
     private val extraModels = listOf(
@@ -132,7 +148,6 @@ internal object IosDeviceCapability {
         val supported: Boolean get() = blockers.isEmpty()
     }
 
-    private val COMMON_DEVICE_RAM_GB = doubleArrayOf(1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 18.0, 24.0, 32.0)
     private const val GIB = 1024.0 * 1024.0 * 1024.0
 
     /** The simulator reports the Mac's memory, so it is treated as an 8 GB Pro Max-class iPhone. */
@@ -142,7 +157,7 @@ internal object IosDeviceCapability {
     val ramGb: Double by lazy {
         if (isSimulator) return@lazy SIMULATED_RAM_GB
         val decimalGb = NSProcessInfo.processInfo.physicalMemory.toDouble() / 1_000_000_000.0
-        COMMON_DEVICE_RAM_GB.minBy { abs(it - decimalGb) }
+        RamTier.fromReportedGb(decimalGb)
     }
 
     private const val SIMULATED_RAM_GB = 8.0

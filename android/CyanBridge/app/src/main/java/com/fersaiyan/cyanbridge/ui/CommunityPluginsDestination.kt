@@ -18,15 +18,14 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fersaiyan.cyanbridge.ai.router.AiProviderPrefs
 import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaRaybanManager
-import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionContract
-import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionResult
 import com.fersaiyan.cyanbridge.media.autocapture.AutoAudioCapturePrefs
 import com.fersaiyan.cyanbridge.media.autocapture.AutoAudioCaptureService
 import com.fersaiyan.cyanbridge.devices.memomind.webplugin.MemoMindWebPluginsActivity
 import com.fersaiyan.cyanbridge.plugins.PluginVoicePermissions
 import com.fersaiyan.cyanbridge.plugins.mentra.MentraMiniappHost
 import com.fersaiyan.cyanbridge.plugins.settings.AndroidNativePluginHost
-import com.fersaiyan.cyanbridge.plugins.walkingaid.WalkingAidService
+import com.fersaiyan.cyanbridge.ai.questions.SpokenSystemTurnPrimer
+import com.fersaiyan.cyanbridge.plugins.PluginVoiceCommands
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import com.fersaiyan.cyanbridge.shared.navigation.AppDestination
 import com.fersaiyan.cyanbridge.shared.plugins.CommunityPluginCardData
@@ -47,6 +46,9 @@ import com.fersaiyan.cyanbridge.shared.ui.plugins.CommunityPluginsScreen
 import com.fersaiyan.cyanbridge.shared.ui.plugins.CommunityPluginsViewModel
 import com.fersaiyan.cyanbridge.tasker.TaskerProfileGuidance
 import com.fersaiyan.cyanbridge.ui.main.openAppDestination
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -103,11 +105,11 @@ class CommunityPluginsDestination : NavScreen() {
     }
 
     private val metaWearablePermissionLauncher =
-        registerForActivityResult(MetaCameraPermissionContract()) { result ->
+        registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
             val pluginId = pendingMetaCameraPlugin
             pendingMetaCameraPlugin = null
             if (pluginId == null) return@registerForActivityResult
-            if (result == MetaCameraPermissionResult.Granted) {
+            if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
                 applyNativePluginToggle(pluginId, enabled = true)
             } else {
                 val manager = MetaRaybanManager.getInstance(this)
@@ -287,7 +289,7 @@ class CommunityPluginsDestination : NavScreen() {
                     onGranted = { applyNativePluginToggle(pluginId, enabled = true) },
                     onRequestNeeded = {
                         pendingMetaCameraPlugin = pluginId
-                        metaWearablePermissionLauncher.launch(Unit)
+                        metaWearablePermissionLauncher.launch(Permission.CAMERA)
                     },
                     onError = { error ->
                         android.util.Log.e(
@@ -327,14 +329,21 @@ class CommunityPluginsDestination : NavScreen() {
         applyNativePluginToggle(pluginId, enabled)
     }
 
+    /**
+     * Saves a plugin's switch. A plugin with a voice tag (PluginVoiceCommands) is only enabled: the voice command or the
+     * glasses-tab shortcut starts it, and its tag joins the SMART decision turn (re-primed here). Walking Aid's own flag
+     * means "running", so enabling leaves it alone. Off stops it.
+     */
     private fun applyNativePluginToggle(pluginId: String, enabled: Boolean) {
         CommunityPluginPrefs.setNativePluginEnabled(this, pluginId, enabled)
         viewModel.onNativePluginToggled(pluginId, enabled)
+        val tagged = pluginId in PluginVoiceCommands.TAGGED_PLUGIN_IDS
+        if (tagged) SpokenSystemTurnPrimer.onSetupMaybeChanged(this, "$pluginId ${if (enabled) "on" else "off"}")
         val pluginFlag = nativePluginEnabledPrefs[pluginId] ?: return
-        pluginFlag[this] = enabled
+        if (!(enabled && pluginId == NativePluginIds.WALKING_AID)) pluginFlag[this] = enabled
         when {
             !enabled -> AndroidNativePluginHost(this).stopPlugin(pluginId)
-            pluginId == NativePluginIds.WALKING_AID -> WalkingAidService.start(this)
+            tagged -> Unit
             pluginId == NativePluginIds.AUTO_AUDIO -> AutoAudioCaptureService.start(this)
         }
     }
@@ -474,8 +483,12 @@ class CommunityPluginsDestination : NavScreen() {
         private const val STATE_PENDING_TASKER_FILE_NAME = "pending_tasker_download_file_name"
         private val taskerDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+        // Asked when switched on, so a voice command can start the plugin later without a prompt.
         private val VOICE_PLUGIN_IDS = setOf(
             NativePluginIds.AUTO_AUDIO,
+            NativePluginIds.LIVE_CAPTION_RELAY,
+            NativePluginIds.HANDS_FREE_TRANSLATOR,
+            NativePluginIds.MEETING_SPARK_NOTES,
         )
 
         private val NOTIFICATION_PLUGIN_IDS = setOf(
@@ -484,15 +497,22 @@ class CommunityPluginsDestination : NavScreen() {
     }
 }
 
+/** Glasses classes with a camera the camera plugins (Walking Aid) can use; the Plugins cards and voice tags agree. */
+internal fun hasPluginCamera(selectedClass: DeviceClass?): Boolean =
+    selectedClass in setOf(DeviceClass.HEY_CYAN, DeviceClass.META_RAYBAN, DeviceClass.UNKNOWN)
+
+/** Whether [pluginId] can run with [selectedClass] (null: nothing selected yet, treated as unknown glasses). */
+internal fun nativePluginSupported(selectedClass: DeviceClass?, pluginId: String): Boolean {
+    val glasses = selectedClass ?: DeviceClass.UNKNOWN
+    if (pluginId == NativePluginIds.WALKING_AID && !hasPluginCamera(glasses)) return false
+    return pluginId !in GlassesFamilyProfiles.forClass(glasses).unsupportedNativePlugins
+}
+
 /** The native plugins the selected glasses support, and the relay's community catalog. */
 private class AndroidCommunityPluginsPlatform(private val context: Context) : CommunityPluginsPlatform {
     override fun nativePlugins(): List<NativePluginCardData> {
         val selectedClass = DeviceProfileStore.selectedClass(context)
-        val hasCamera = selectedClass in setOf(
-            DeviceClass.HEY_CYAN,
-            DeviceClass.META_RAYBAN,
-            DeviceClass.UNKNOWN,
-        )
+        val hasCamera = hasPluginCamera(selectedClass)
         val hasOnboardStorage = selectedClass == DeviceClass.HEY_CYAN || selectedClass == DeviceClass.UNKNOWN
 
         val autoAudioDescription = when (selectedClass) {
@@ -560,8 +580,8 @@ private class AndroidCommunityPluginsPlatform(private val context: Context) : Co
             ),
             NativePluginCardData(
                 id = NativePluginIds.ERRAND_BRAIN,
-                title = "Errand Brain",
-                description = "Turns live voice notes into checklist tasks. Say “remind me in…” to schedule a phone reminder.",
+                title = context.getString(R.string.plugin_remind_me_name),
+                description = context.getString(R.string.plugin_remind_me_description),
                 badge = "Planner",
                 enabled = CommunityPluginPrefs.isNativePluginEnabled(context, NativePluginIds.ERRAND_BRAIN),
                 hasSettings = true,

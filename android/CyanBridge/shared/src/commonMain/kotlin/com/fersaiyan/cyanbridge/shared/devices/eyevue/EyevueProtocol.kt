@@ -1,16 +1,20 @@
 package com.fersaiyan.cyanbridge.shared.devices.eyevue
 
-import com.fersaiyan.cyanbridge.shared.devices.GlassesPhotoLimits
 import com.fersaiyan.cyanbridge.shared.platform.platformCurrentTimeMillis
 import com.fersaiyan.cyanbridge.shared.platform.platformUtcOffsetMinutes
-import kotlinx.atomicfu.locks.SynchronizedObject
-import kotlinx.atomicfu.locks.synchronized
 
 data class EyevueFrame(val commandId: Int, val payload: ByteArray)
 
 data class EyevueBattery(val percent: Int, val isCharging: Boolean)
 
 data class EyevueCustomer(val project: String, val customer: String)
+
+/**
+ * The device-info reply ([EyevueProtocol.CMD_GET_DEVICE_INFO]): the Bluetooth firmware version, the
+ * Wi-Fi/camera chip's firmware version as the glasses relay it (null while they report none), and the
+ * device version number.
+ */
+data class EyevueDeviceInfo(val bluetoothVersion: String, val cameraVersion: String?, val deviceVersion: Int)
 
 data class EyevueVolume(val system: Int, val media: Int, val call: Int)
 
@@ -279,6 +283,19 @@ object EyevueProtocol {
         return EyevueCustomer(project = readPart(0), customer = readPart(4))
     }
 
+    /**
+     * The device-info reply: 7 bytes, `[bt major, minor, patch, camera major, minor, patch, device version]`.
+     * An all-zero version means the glasses did not report it.
+     */
+    fun parseDeviceInfo(frame: EyevueFrame): EyevueDeviceInfo? {
+        if (frame.commandId != CMD_GET_DEVICE_INFO || frame.payload.size < 7) return null
+        val b = frame.payload.map { it.toInt() and 0xFF }
+        fun version(offset: Int): String? =
+            if (b[offset] == 0 && b[offset + 1] == 0 && b[offset + 2] == 0) null else "${b[offset]}.${b[offset + 1]}.${b[offset + 2]}"
+        val bluetooth = version(0) ?: return null
+        return EyevueDeviceInfo(bluetoothVersion = bluetooth, cameraVersion = version(3), deviceVersion = b[6])
+    }
+
     fun parseVoiceAssistantStatus(frame: EyevueFrame): EyevueVoiceAssistantStatus? {
         if (frame.commandId != CMD_GET_VOICE_ASSISTANT_STATUS || frame.payload.isEmpty()) return null
         val value = frame.payload[0].toInt() and 0xFF
@@ -367,62 +384,3 @@ class EyevueFrameDecoder {
     }
 }
 
-/** Reassembles the AA15 photo stream used by the vendor's AI-photo path. */
-class EyevuePhotoAssembler(private val maxImageBytes: Int = GlassesPhotoLimits.MAX_IMAGE_BYTES) {
-    private val lock = SynchronizedObject()
-    private val chunks = mutableListOf<ByteArray>()
-    private var size = 0
-    private var receiving = false
-
-    fun append(packet: ByteArray): ByteArray? {
-        return synchronized(lock) {
-            if (packet.size < 8) return null
-            val payloadEnd = packet.size - 3
-            when (packet[4].toInt() and 0xFF) {
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START -> {
-                    clear()
-                    receiving = true
-                    null
-                }
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA -> {
-                    // Each photo-data payload starts with a four-byte chunk address.
-                    val imageStart = 9
-                    if (receiving && payloadEnd > imageStart) {
-                        if (size + payloadEnd - imageStart > maxImageBytes) {
-                            reset()
-                            return null
-                        }
-                        chunks += packet.copyOfRange(imageStart, payloadEnd)
-                        size += payloadEnd - imageStart
-                    }
-                    null
-                }
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END -> {
-                    if (!receiving) return null
-                    receiving = false
-                    val image = ByteArray(size)
-                    var offset = 0
-                    chunks.forEach { chunk ->
-                        chunk.copyInto(image, offset)
-                        offset += chunk.size
-                    }
-                    clear()
-                    image.takeIf { it.isNotEmpty() }
-                }
-                else -> null
-            }
-        }
-    }
-
-    fun reset() {
-        synchronized(lock) {
-            receiving = false
-            clear()
-        }
-    }
-
-    private fun clear() {
-        chunks.clear()
-        size = 0
-    }
-}

@@ -1,11 +1,19 @@
 package com.fersaiyan.cyanbridge.devices.tunebuds
 
 import android.content.Context
+import com.fersaiyan.cyanbridge.shared.prefs.AppPrefs
+import android.os.SystemClock
 import android.util.Log
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveImageButtonRouter
+import com.fersaiyan.cyanbridge.ai.questions.GlassesButtonQuestions
+import com.fersaiyan.cyanbridge.ai.questions.TuneBudsQuestionPhoto
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticEvents
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticSubsystem
 import com.fersaiyan.cyanbridge.glasses.GlassesPhotoCapture
+import com.fersaiyan.cyanbridge.glasses.GlassesPhotoTransferException
 import com.fersaiyan.cyanbridge.glasses.NativeGlassesPhotoCapture
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
+import com.fersaiyan.cyanbridge.shared.devices.GlassesIdentity
 import com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsAiPhotoListener
 import com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsFota
 import com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsProtocol
@@ -24,6 +32,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -54,8 +64,15 @@ data class TuneBudsState(
 /** Owns the TuneBuds SPP link; the shared [TuneBudsSession] runs the AB Mate commands over it. */
 class TuneBudsManager private constructor(context: Context) {
     companion object {
+        /** AI record (meeting ASR / translation): [type, 1] starts, [type, 0] stops; audio as 0xB2. */
+        private const val CMD_AI_RECORD_STATE = 0xB1
         private const val TAG = "TuneBudsManager"
         private const val MIC_REQUEST_WAIT_MS = 2_000L
+        /** A failed AI photo is taken again once only when it failed within this time. */
+        private const val PHOTO_RETRY_WINDOW_MS = 6_000L
+        private const val PHOTO_RETRY_MIN_TIMEOUT_MS = 5_000L
+
+        /** Per-address project ids seen in the pairing scan (the link does not report them). */
 
         @Volatile
         private var instance: TuneBudsManager? = null
@@ -66,16 +83,30 @@ class TuneBudsManager private constructor(context: Context) {
             }
     }
 
-    private val client = TuneBudsSppClient(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val client = TuneBudsSppClient(appContext)
+
+    /**
+     * The AI photo for a wake handled without the main screen. No permission prompt is possible there: the
+     * high-quality (hotspot) path relies on the permissions granted earlier in the app.
+     */
+    private val backgroundQuestionPhoto by lazy { TuneBudsQuestionPhoto({ this }) { _, onGranted -> onGranted() } }
     private val session = client.session
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operationMutex = Mutex()
     private val _state = MutableStateFlow(TuneBudsState())
     private var connectJob: Job? = null
+
+    /** The current AI photo capture failed in a way a new capture may fix (see [capturePhotoForAi]). */
+    @Volatile private var photoFailureRetryable = false
     private val photoCapture = NativeGlassesPhotoCapture(
         device = DeviceClass.TUNEBUDS,
         connected = { client.isConnected },
-        trigger = session::requestAiPhoto,
+        trigger = {
+            session.logChunks = TuneBudsLinkTuning.chunkLog()
+            session.strictPhotoEnd = TuneBudsLinkTuning.strictTail()
+            session.requestAiPhoto()
+        },
         resetStream = session::resetAiPhoto,
         manualScope = scope,
     )
@@ -86,6 +117,7 @@ class TuneBudsManager private constructor(context: Context) {
     val wakeWordEvents: SharedFlow<Int> get() = session.wakeEvents
 
     init {
+        com.fersaiyan.cyanbridge.glasses.GlassesLinkState.follow(com.fersaiyan.cyanbridge.glasses.GlassesLinkState.Source.TUNEBUDS, client.state.map { it == TuneBudsSppState.CONNECTED })
         session.aiPhotoListener = object : TuneBudsAiPhotoListener {
             override fun onChunk(startsPhoto: Boolean) {
                 photoCapture.onPacket()
@@ -102,6 +134,7 @@ class TuneBudsManager private constructor(context: Context) {
 
             override fun onFailure(message: String) {
                 Log.w(TAG, message)
+                photoFailureRetryable = session.lastPhotoFailureRetryable
                 photoCapture.onFailure(message)
             }
         }
@@ -119,10 +152,31 @@ class TuneBudsManager private constructor(context: Context) {
                     TuneBudsSppState.ERROR -> session.state.value.lastError ?: "TuneBuds connection failed"
                 }
                 _state.update { it.copy(connectionLabel = label, protocolState = transportState.name) }
+                // Support reports: the link history (identical states fold into one event).
+                DiagnosticEvents.info(DiagnosticSubsystem.BLE, "tunebuds link", mapOf("state" to transportState.name))
+            }
+        }
+        // A wake while the main screen does not exist (screen-off apps keep it; Android may destroy it, or the user
+        // swipes the app away): the background question path, like the Mentra and MemoMind buttons. While the screen
+        // exists, DeviceManagerRegistry's collector handles the wake and onWake does nothing.
+        scope.launch {
+            session.wakeEvents.collect { mode ->
+                DiagnosticEvents.info(DiagnosticSubsystem.BLE, "tunebuds wake", mapOf("mode" to mode.toString()))
+                GlassesButtonQuestions.onWake(appContext, DeviceClass.TUNEBUDS, "tunebuds") { backgroundQuestionPhoto }
             }
         }
         // Read the latest value, not the emitted one, so a late update never restores stale data.
         scope.launch { session.state.collect { _state.update { it.copy(device = session.state.value) } } }
+        // Firmware identity in the log, for comparing units in field reports.
+        scope.launch {
+            session.state.map { Triple(it.model, it.firmwareVersion, it.coprocessorVersion) }
+                .distinctUntilChanged()
+                .collect { (model, firmware, coprocessor) ->
+                    if (firmware != null || coprocessor != null) {
+                        Log.i("TuneBudsManager", "TuneBuds versions: model=$model firmware=$firmware camera=$coprocessor")
+                    }
+                }
+        }
     }
 
     @Synchronized
@@ -145,6 +199,7 @@ class TuneBudsManager private constructor(context: Context) {
             deviceAddress = normalizedAddress,
             deviceName = deviceName,
         )
+        DiagnosticEvents.info(DiagnosticSubsystem.BLE, "tunebuds connect", mapOf("same_address" to sameAddress.toString()))
         connectJob = scope.launch {
             client.connect(normalizedAddress).getOrElse { error ->
                 updateError(error.message ?: "TuneBuds connection failed")
@@ -185,10 +240,34 @@ class TuneBudsManager private constructor(context: Context) {
         session.closeCamera()
     }
 
-    suspend fun capturePhotoForAi(timeoutMs: Long = 15_000L): ByteArray {
+    /**
+     * Takes an AI photo over the command link. A transfer the glasses failed (failure status, or a
+     * final chunk showing missing data) is taken again once when it failed quickly.
+     */
+    internal suspend fun capturePhotoForAi(
+        timeoutMs: Long = 15_000L,
+        events: NativeGlassesPhotoCapture.PhotoEvents? = null,
+    ): ByteArray {
         check(operationMutex.tryLock()) { "TuneBuds camera is busy with another operation" }
-        try { return photoCapture.capture(timeoutMs) }
-        finally { operationMutex.unlock() }
+        try {
+            val startedAt = SystemClock.elapsedRealtime()
+            photoFailureRetryable = false
+            try {
+                return photoCapture.capture(timeoutMs, events)
+            } catch (failure: GlassesPhotoTransferException) {
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                if (!photoFailureRetryable || elapsed >= PHOTO_RETRY_WINDOW_MS || !TuneBudsLinkTuning.retryOnFail()) {
+                    throw failure
+                }
+                Log.i(TAG, "AI photo failed after $elapsed ms (${failure.message}); taking it again once")
+                photoFailureRetryable = false
+                return photoCapture.capture((timeoutMs - elapsed).coerceAtLeast(PHOTO_RETRY_MIN_TIMEOUT_MS), events).also {
+                    Log.i(TAG, "AI photo retry succeeded after ${SystemClock.elapsedRealtime() - startedAt} ms")
+                }
+            }
+        } finally {
+            operationMutex.unlock()
+        }
     }
 
     fun toggleVideo() = launchCommand("toggle video recording", usesCamera = true) { session.toggleVideo() }
@@ -250,6 +329,37 @@ class TuneBudsManager private constructor(context: Context) {
         session.state.value.batteryPercent
     }
 
+    /**
+     * Remembers the project id the glasses advertised while being paired (see
+     * [TuneBudsProtocol.projectIdFromAdvert]) for each of their [addresses].
+     */
+    fun rememberAdvertisedProjectId(projectId: String, vararg addresses: String?) {
+        val code = GlassesIdentity.modelCode(projectId) ?: return
+        addresses.mapNotNull { it?.trim()?.uppercase()?.takeIf(String::isNotEmpty) }.distinct().forEach { address ->
+            AppPrefs.DeviceProfile.tuneBudsProjectId[address.replace(':', '_')].set(code)
+        }
+    }
+
+    /** The project id [address] advertised when it was paired; null when it was never seen. */
+    fun advertisedProjectId(address: String? = _state.value.deviceAddress): String? {
+        val key = address?.trim()?.uppercase()?.takeIf(String::isNotEmpty)?.replace(':', '_') ?: return null
+        return GlassesIdentity.modelCode(AppPrefs.DeviceProfile.tuneBudsProjectId[key].get())
+    }
+
+    /**
+     * What the connected glasses reported about their model: the advertised project id, the model string
+     * from device info, and the camera coprocessor's version and type. Unreported fields are null.
+     */
+    fun identity(): GlassesIdentity {
+        val device = _state.value.device
+        return GlassesIdentity(
+            deviceModelCode = advertisedProjectId(),
+            modelString = GlassesIdentity.modelString(device.model),
+            cameraVersion = GlassesIdentity.version(device.coprocessorVersion),
+            coprocessor = GlassesIdentity.tuneBudsCoprocessor(device.cameraCoprocessorType),
+        )
+    }
+
     /** Re-reads the firmware version, model and coprocessor version; returns the session state. */
     suspend fun refreshVersions() = operationMutex.withLock {
         if (client.isConnected) runCatching { session.requestVersion() }
@@ -272,6 +382,57 @@ class TuneBudsManager private constructor(context: Context) {
             Log.w(TAG, "Could not open the TuneBuds microphone", error)
             session.micAudioListener = null
             false
+        }
+    }
+
+    /**
+     * Debug trial of the official app's non-SCO microphone paths. Logs the AI capabilities, marks
+     * the AI service as authorised (0xF7 key 0x8B = 01 01, as the official app does after its AI
+     * kit starts), then asks for AI record (0xB1 [00 01]); if that is refused and the glasses
+     * report Opus support, AI chat in Opus mode (0xB0 [02]). Audio arrives as 0xB2 on [listener].
+     * Returns the path that was accepted ("record" or "chat"), or null.
+     */
+    suspend fun startAiRecordMic(listener: (ByteArray) -> Unit): String? {
+        if (!client.isConnected) return null
+        runCatching { session.requestCapabilities() }
+        val st = session.state.value
+        Log.i(TAG, "TuneBuds AI capabilities: opus=${st.supportOpus} aiChat=${st.supportAiChat} aiKit=${st.aiKitSupport}")
+        session.micAudioListener = listener
+        val auth = runCatching {
+            withTimeoutOrNull(MIC_REQUEST_WAIT_MS) {
+                session.request(TuneBudsProtocol.CMD_GLASS_CONFIG, TuneBudsProtocol.buildConfigPayload(0x8B, byteArrayOf(1, 1)))
+            }
+        }
+        Log.i(TAG, "TuneBuds AI service-auth config: ${auth.getOrNull()?.payload?.let { TuneBudsProtocol.parseStatus(it) } ?: auth.exceptionOrNull()?.message ?: "no response"}")
+        val record = runCatching {
+            withTimeoutOrNull(MIC_REQUEST_WAIT_MS) { session.request(CMD_AI_RECORD_STATE, byteArrayOf(0, 1)) }
+        }
+        val recordStatus = record.getOrNull()?.payload?.let { TuneBudsProtocol.parseStatus(it) }
+        Log.i(TAG, "TuneBuds AI record start 0xB1 [00 01]: status=$recordStatus ${record.exceptionOrNull()?.message ?: ""}")
+        if (recordStatus == 0) return "record"
+        if (st.supportOpus == 1 || st.supportOpus == null) {
+            val chat = runCatching {
+                withTimeoutOrNull(MIC_REQUEST_WAIT_MS) {
+                    session.request(TuneBudsProtocol.CMD_AI_CHAT_STATE, byteArrayOf(TuneBudsProtocol.AI_CHAT_OPEN_OPUS.toByte()))
+                }
+            }
+            Log.i(TAG, "TuneBuds AI chat Opus 0xB0 [02]: status=${chat.getOrNull()?.payload?.let { TuneBudsProtocol.parseStatus(it) }} ${chat.exceptionOrNull()?.message ?: ""}")
+            return "chat"
+        }
+        session.micAudioListener = null
+        return null
+    }
+
+    suspend fun stopAiRecordMic(path: String?) {
+        try {
+            if (client.isConnected) runCatching {
+                withTimeoutOrNull(MIC_REQUEST_WAIT_MS) {
+                    if (path == "record") session.request(CMD_AI_RECORD_STATE, byteArrayOf(0, 0))
+                    else session.request(TuneBudsProtocol.CMD_AI_CHAT_STATE, byteArrayOf(TuneBudsProtocol.AI_CHAT_CLOSE.toByte()))
+                }
+            }
+        } finally {
+            session.micAudioListener = null
         }
     }
 
@@ -326,6 +487,8 @@ class TuneBudsManager private constructor(context: Context) {
 
     private fun updateError(message: String) {
         Log.w(TAG, message)
+        // Connection and command failures reach support reports (android.util.Log alone is often cut by the phone).
+        DiagnosticEvents.warn(DiagnosticSubsystem.BLE, "tunebuds: $message")
         session.reportError(message)
     }
 }

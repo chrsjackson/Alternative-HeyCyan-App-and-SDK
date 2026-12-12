@@ -1,5 +1,6 @@
 package com.fersaiyan.cyanbridge.shared.customization
 
+import com.fersaiyan.cyanbridge.shared.devices.GlassesIdentity
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -34,11 +35,22 @@ data class GlassesFirmwareInfo(
     val bleFirmwareVersion: String,
     val wifiHardwareVersion: String? = null,
     val wifiFirmwareVersion: String? = null,
+    /**
+     * The unit's classic Bluetooth address (`AA:BB:CC:DD:EE:FF`, see [com.fersaiyan.cyanbridge.shared.devices.UnitMac]);
+     * the build is tied to it. Null when the glasses did not report it: then no request is sent.
+     */
+    val unitMac: String? = null,
+    /**
+     * What the glasses reported about their model (model code, model string, camera chip). The service
+     * matches the base firmware on the model code, so one model's build never goes to another.
+     */
+    val identity: GlassesIdentity = GlassesIdentity(),
 ) {
     val label: String
         get() = buildString {
             append(family.label)
             if (model.isNotBlank() && !model.equals(family.label, ignoreCase = true)) append(" ").append(model)
+            identity.deviceModelCode?.takeUnless { it.equals(model, ignoreCase = true) }?.let { append(" (").append(it).append(")") }
             append(" · BLE ").append(bleFirmwareVersion)
             wifiFirmwareVersion?.takeIf { it.isNotBlank() }?.let { append(" · Wi-Fi ").append(it) }
         }
@@ -121,12 +133,19 @@ data class CustomizationJob(
     val gates: List<CustomizationGate>,
     val artifactFilename: String?,
     val createdAt: String,
+    /** Where the user e-mails the accessibility proof for a capture-cue request (from the job's `accessibility`). */
+    val supportEmail: String? = null,
 ) {
     val isActive: Boolean get() = status in ACTIVE_STATUSES
 
+    /** The code the user quotes in the proof e-mail and support messages: the job id. */
+    val requestCode: String get() = id
+
     companion object {
         /** `built` stays active only for jobs created before the review flow. */
-        val ACTIVE_STATUSES = setOf("draft", "uploading", "awaiting_base_firmware", "queued", "building", "built")
+        val ACTIVE_STATUSES = setOf(
+            "draft", "uploading", "awaiting_accessibility_verification", "awaiting_base_firmware", "queued", "building", "built",
+        )
     }
 }
 
@@ -162,10 +181,23 @@ data class CustomizationJobRequest(
     val disableLedFlash: Boolean,
     val muteShutter: Boolean,
     val consentVersion: String,
-)
+    /**
+     * The capture-cue accessibility attestation, sent only with [disableLedFlash] / [muteShutter]: the user
+     * declares they are blind or have low vision and that turning the cue off is lawful in [attestedCountry].
+     */
+    val attestedCountry: String? = null,
+) {
+    val capturesCue: Boolean get() = disableLedFlash || muteShutter
+}
 
 object CustomizationJson {
     const val SERVICE_NOT_OPEN = "The customization service is not open yet."
+
+    /** Version of the capture-cue declaration the app shows (the server's ACCESSIBILITY_CONSENT_VERSION). */
+    const val ACCESSIBILITY_CONSENT_VERSION = "2026-11-28"
+
+    /** Fallback when the server does not name the support address. */
+    const val SUPPORT_EMAIL = "suporte_tech@cyanbridgelabs.com"
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -254,6 +286,7 @@ object CustomizationJson {
             gates = gates,
             artifactFilename = obj.obj("artifact")?.str("filename"),
             createdAt = obj.str("created_at").orEmpty(),
+            supportEmail = obj.obj("accessibility")?.str("support_email")?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -282,10 +315,16 @@ object CustomizationJson {
         val g = request.glasses
         put("device_family", g.family.wire)
         put("device_model", g.model)
+        g.unitMac?.let { put("unitMac", it) }
         put("ble_hardware_version", g.bleHardwareVersion)
         put("ble_firmware_version", g.bleFirmwareVersion)
         g.wifiHardwareVersion?.takeIf { it.isNotBlank() }?.let { put("wifi_hardware_version", it) }
         g.wifiFirmwareVersion?.takeIf { it.isNotBlank() }?.let { put("wifi_firmware_version", it) }
+        // Only what the glasses reported; an unknown field is left out (the service reads it as null).
+        g.identity.deviceModelCode?.let { put("device_model_code", it) }
+        g.identity.modelString?.let { put("model_string", it) }
+        g.identity.cameraVersion?.let { put("camera_version", it) }
+        g.identity.coprocessor?.let { put("coprocessor", it) }
         if (request.wakePhrase != null) {
             put("wake_phrase", request.wakePhrase)
             put("wake_language", request.wakeLanguage)
@@ -300,6 +339,13 @@ object CustomizationJson {
             put("version", request.consentVersion)
             put("accepted", true)
         })
+        if (request.capturesCue) {
+            put("accessibility", buildJsonObject {
+                put("attestation", true)
+                put("attested_country", request.attestedCountry.orEmpty())
+                put("consent_version", ACCESSIBILITY_CONSENT_VERSION)
+            })
+        }
     }.toString()
 
     /** "power_on" -> "Power on". */

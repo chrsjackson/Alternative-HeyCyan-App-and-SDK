@@ -10,10 +10,13 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.lifecycle.lifecycleScope
 import com.fersaiyan.cyanbridge.R
 import com.fersaiyan.cyanbridge.devices.metarayban.MetaDatPermissions
-import com.fersaiyan.cyanbridge.devices.metarayban.MetaCameraPermissionResult
 import com.fersaiyan.cyanbridge.shared.glasses.MetaRaybanUiState
 import com.fersaiyan.cyanbridge.ui.debug.DebugLogSupport
 import com.fersaiyan.cyanbridge.ui.dialog.ExpressiveDialogs
+import com.meta.wearable.dat.core.types.DatResult
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionError
+import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,7 +30,7 @@ internal class MetaRaybanUiController(
     host: MainScreenHost,
     private val devices: DeviceManagerRegistry,
     private val metaAndroidPermissionLauncher: ActivityResultLauncher<Array<String>>,
-    private val metaWearablePermissionLauncher: ActivityResultLauncher<Unit>,
+    private val metaWearablePermissionLauncher: ActivityResultLauncher<Permission>,
 ) : MainScreenController(host) {
     private var pendingMetaDatAction: (() -> Unit)? = null
     private var pendingMetaCameraAction: (() -> Unit)? = null
@@ -59,26 +62,22 @@ internal class MetaRaybanUiController(
         }
     }
 
-    fun onWearablePermissionResult(result: MetaCameraPermissionResult) {
+    fun onWearablePermissionResult(result: DatResult<PermissionStatus, PermissionError>) {
         val action = pendingMetaCameraAction
         pendingMetaCameraAction = null
         enabledMetaCameraCheckActive = false
         metaCameraReadinessInProgress = false
-        val manager = devices.getOrCreateMetaRaybanManager()
-        when (result) {
-            MetaCameraPermissionResult.Granted -> {
-                manager.recordCameraPermissionResult(true)
-                action?.invoke()
-            }
-            MetaCameraPermissionResult.Denied -> {
-                manager.recordCameraPermissionResult(false)
-                showMetaError("DAT camera permission", "Meta camera permission was denied")
-            }
-            is MetaCameraPermissionResult.Failed -> {
-                manager.recordCameraPermissionResult(false)
-                showMetaError("DAT camera permission", result.description)
-            }
-        }
+        result.fold(
+            onSuccess = { status ->
+                val granted = status == PermissionStatus.Granted
+                devices.getOrCreateMetaRaybanManager().recordCameraPermissionResult(granted)
+                if (granted) action?.invoke() else showMetaError("DAT camera permission", "Meta camera permission was denied")
+            },
+            onFailure = { error, _ ->
+                devices.getOrCreateMetaRaybanManager().recordCameraPermissionResult(false)
+                showMetaError("DAT camera permission", error.description)
+            },
+        )
     }
 
     fun metaAndroidPermissionsMissing(): Array<String> {
@@ -128,7 +127,7 @@ internal class MetaRaybanUiController(
                     onGranted = { metaCameraReadinessInProgress = false; action() },
                     onRequestNeeded = {
                         pendingMetaCameraAction = action
-                        metaWearablePermissionLauncher.launch(Unit)
+                        metaWearablePermissionLauncher.launch(Permission.CAMERA)
                     },
                     onError = { error -> showMetaError("DAT camera permission", error) },
                 )

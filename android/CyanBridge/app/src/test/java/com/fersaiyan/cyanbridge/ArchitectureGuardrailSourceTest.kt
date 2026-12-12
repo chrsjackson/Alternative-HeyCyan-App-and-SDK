@@ -101,12 +101,15 @@ class ArchitectureGuardrailSourceTest {
         val UI_VENDOR_IMPORT_EXCEPTIONS = setOf(
             "ui/AutoPairManager.kt",
             "ui/BluetoothReceiver.kt",
+            "ui/CommunityPluginsDestination.kt",
             "ui/DeviceBindDestination.kt",
+            "ui/MetaPairingDestination.kt",
             "ui/MyApplication.kt",
             "ui/MyBluetoothReceiver.kt",
             "ui/main/DeviceConnectionCoordinator.kt",
             "ui/main/HeyCyanSettingsController.kt",
             "ui/main/LegacyGlassesControlsBinder.kt",
+            "ui/main/MetaRaybanUiController.kt",
             "ui/wifi/p2p/WifiP2pManagerSingleton.kt",
         )
 

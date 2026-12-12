@@ -3,15 +3,13 @@ package com.fersaiyan.cyanbridge.customization
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import com.fersaiyan.cyanbridge.ota.FirmwareClient
-import com.fersaiyan.cyanbridge.ota.FirmwareResult
-import com.fersaiyan.cyanbridge.ota.InstalledFirmwareVersions
 import com.fersaiyan.cyanbridge.ota.customFirmwareHost
 import com.fersaiyan.cyanbridge.ota.allowsDebugLocalHttp
 import com.fersaiyan.cyanbridge.agent.AndroidProAccountPlatform
 import com.fersaiyan.cyanbridge.agent.ProSubscriptionServerPrefs
 import com.fersaiyan.cyanbridge.ai.router.AiProviderPrefs
 import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
+import com.fersaiyan.cyanbridge.devices.eyevue.EyevueCameraFirmwareInstaller
 import com.fersaiyan.cyanbridge.devices.eyevue.EyevueManager
 import com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager
 import com.fersaiyan.cyanbridge.glasses.GlassesDeviceInfoReader
@@ -22,7 +20,15 @@ import com.fersaiyan.cyanbridge.shared.customization.GlassesFirmwareInfo
 import com.fersaiyan.cyanbridge.shared.customization.GlassesMicCapture
 import com.fersaiyan.cyanbridge.shared.customization.HttpResult
 import com.fersaiyan.cyanbridge.shared.customization.PickedDocument
+import com.fersaiyan.cyanbridge.shared.customization.WifiFirmwareFileNeeded
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
+import com.fersaiyan.cyanbridge.shared.devices.GlassesIdentity
+import com.fersaiyan.cyanbridge.shared.devices.UnitMac
+import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueBundlePart
+import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueBundleSequence
+import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueCameraInstallCheck
+import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueCameraStage
+import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevuePartOutcome
 import com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsFota
 import com.oudmon.ble.base.bluetooth.BleOperateManager
 import kotlinx.coroutines.Dispatchers
@@ -52,10 +58,15 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
                 if (!BleOperateManager.getInstance().isConnected) return missing("Connect your HeyCyan glasses, then check again.")
                 val info = GlassesDeviceInfoReader.readGlassesDeviceInfo()
                     ?: return missing("The HeyCyan glasses did not report their firmware versions. Check again.")
+                // The glasses' own classic Bluetooth address, read through the vendor SDK (not the BLE scan address).
+                val mac = UnitMac.fromHeyCyanSdk(GlassesDeviceInfoReader.readClassicBluetoothAddress())
                 found(
                     CustomizationFamily.HEYCYAN, name.ifBlank { "HeyCyan" },
                     bleHw = info.hardwareVersion, bleFw = info.firmwareVersion,
                     wifiHw = info.wifiHardwareVersion, wifiFw = info.wifiFirmwareVersion,
+                    unitMac = mac,
+                    // HeyCyan's hardware label is the model code its update service and its own updater use.
+                    identity = GlassesIdentity(deviceModelCode = GlassesIdentity.modelCode(info.hardwareVersion)),
                 )
             }
             DeviceClass.EYEVUE -> {
@@ -63,17 +74,34 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
                 if (!manager.isConnected()) return missing("Connect your EyeVue glasses, then check again.")
                 val info = manager.readRcspTargetInfo()
                     ?: return missing("The EyeVue glasses did not report their firmware version. Check again.")
-                val version = info.version ?: return missing("The EyeVue glasses reported no firmware version.")
+                // The model code (project + customer) and the camera chip's version come from the vendor commands.
+                if (manager.state.value.project.isNullOrBlank()) runCatching { manager.awaitProject(timeoutMs = 8_000L) }
+                val deviceInfo = manager.state.value.deviceInfo ?: runCatching { manager.awaitDeviceInfo() }.getOrNull()
+                val version = info.version?.let(::shortVersion) ?: deviceInfo?.bluetoothVersion
+                    ?: return missing("The EyeVue glasses reported no firmware version.")
                 val state = manager.state.value
                 val hardware = listOfNotNull(state.project, state.customer).joinToString("").ifBlank { info.projectCode ?: "BR28" }
-                found(CustomizationFamily.EYEVUE, state.deviceName ?: name.ifBlank { "EyeVue" }, hardware, shortVersion(version), null, null)
+                val identity = manager.identity()
+                found(
+                    CustomizationFamily.EYEVUE, state.deviceName ?: name.ifBlank { "EyeVue" }, hardware, version, null,
+                    identity.cameraVersion,
+                    unitMac = info.edrAddress,
+                    identity = identity,
+                )
             }
             DeviceClass.TUNEBUDS -> {
                 val manager = TuneBudsManager.getInstance(context)
                 if (!manager.isConnected()) return missing("Connect your TuneBuds glasses, then check again.")
                 val state = manager.refreshVersions()
                 val version = state.firmwareVersion ?: return missing("The TuneBuds glasses did not report their firmware version. Check again.")
-                found(CustomizationFamily.TUNEBUDS, state.model ?: name.ifBlank { "TuneBuds" }, state.model ?: "BT895x", version, null, state.coprocessorVersion)
+                // TuneBuds are reached over classic Bluetooth (SPP) at the address decoded from their advert
+                // (UnitMac.fromTuneBudsAdvert), so the connected address is the unit's classic address.
+                found(
+                    CustomizationFamily.TUNEBUDS, state.model ?: name.ifBlank { "TuneBuds" }, state.model ?: "BT895x", version, null,
+                    state.coprocessorVersion,
+                    unitMac = UnitMac.normalize(manager.state.value.deviceAddress),
+                    identity = manager.identity(),
+                )
             }
             else -> missing("Select and connect HeyCyan, EyeVue or TuneBuds glasses to customize them.")
         }
@@ -88,6 +116,8 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
         bleFw: String?,
         wifiHw: String?,
         wifiFw: String?,
+        unitMac: String?,
+        identity: GlassesIdentity = GlassesIdentity(),
     ): GlassesDetection {
         val ble = versionToken(bleFw) ?: return missing("The glasses reported no Bluetooth firmware version.")
         return GlassesDetection.Found(
@@ -98,6 +128,8 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
                 bleFirmwareVersion = ble,
                 wifiHardwareVersion = versionToken(wifiHw),
                 wifiFirmwareVersion = versionToken(wifiFw),
+                unitMac = unitMac,
+                identity = identity,
             ),
         )
     }
@@ -183,7 +215,7 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
 
     // ── Install ──
 
-    override suspend fun installFirmware(ref: String, glasses: GlassesFirmwareInfo, progress: (String) -> Unit): String {
+    override suspend fun installFirmware(ref: String, glasses: GlassesFirmwareInfo, progress: (String) -> Unit, wifiRef: String?): String {
         val document = readDocument(ref)
         val bundle = CustomFirmwareBundleReader.read(document.name, document.bytes)
         CustomFirmwareBundleReader.mismatch(bundle, glasses)?.let { throw IllegalStateException(it) }
@@ -191,9 +223,11 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
             CustomizationFamily.HEYCYAN -> {
                 val dir = File(context.filesDir, "ota/custom").apply { mkdirs() }
                 val stamp = System.currentTimeMillis()
-                val wifi = bundle.wifi?.let { attached -> File(dir, "custom_wifi_$stamp.swu").apply { writeBytes(attached.bytes) } }
-                    ?: fetchCatalogWifi(requireNotNull(bundle.wifiCatalog), File(dir, "wifi_$stamp"), progress)
-                val ble = File(dir, "custom_ble_$stamp.bin").apply { writeBytes(bundle.ble.bytes) }
+                // The Wi-Fi .swu comes in the bundle or as a separate file the customer received (never from the server).
+                val wifiBytes = if (bundle.wifiUnchanged) null
+                else bundle.wifi?.bytes ?: separateWifiFile(bundle, wifiRef ?: throw WifiFirmwareFileNeeded())
+                val wifi = wifiBytes?.let { File(dir, "custom_wifi_$stamp.swu").apply { writeBytes(it) } }
+                val ble = File(dir, "custom_ble_$stamp.bin").apply { writeBytes(bundle.requireBle().bytes) }
                 val coordinator = customFirmwareHost?.get()
                 val refusal = if (coordinator == null) {
                     "Open CyanBridge's main screen and try again."
@@ -201,23 +235,20 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
                     withContext(Dispatchers.Main) { coordinator.startCustomFirmware(wifi, ble) }
                 }
                 refusal?.let { reason ->
-                    wifi.delete()
+                    wifi?.delete()
                     ble.delete()
                     throw IllegalStateException(reason)
                 }
-                "Installing: the Wi-Fi part first, then Bluetooth. Follow the progress in the Glasses dashboard's firmware section."
+                if (wifi == null) "Installing the Bluetooth part (your Wi-Fi firmware stays as it is). Follow the progress in the Glasses dashboard's firmware section."
+                else "Installing: the Wi-Fi part first, then Bluetooth. Follow the progress in the Glasses dashboard's firmware section."
             }
-            CustomizationFamily.EYEVUE -> {
-                progress("Sending the firmware to the EyeVue glasses…")
-                val result = EyevueManager.getInstance(context).installRcspFirmware(bundle.ble.bytes, progress)
-                if (!result.startsWith("ok")) throw IllegalStateException(result.removePrefix("error: "))
-                "Installed (${result.removePrefix("ok: ")}). The glasses restarted with your firmware."
-            }
+            CustomizationFamily.EYEVUE -> installEyevue(bundle, glasses, progress)
             CustomizationFamily.TUNEBUDS -> {
-                val md5 = MessageDigest.getInstance("MD5").digest(bundle.ble.bytes).copyOf(4)
+                val tuneBudsImage = bundle.requireBle().bytes
+                val md5 = MessageDigest.getInstance("MD5").digest(tuneBudsImage).copyOf(4)
                 val version = TuneBudsFota.versionCode(bundle.firmwareVersion ?: glasses.bleFirmwareVersion)
                 var lastPercent = -1
-                val outcome = TuneBudsManager.getInstance(context).installFirmware(bundle.ble.bytes, md5, version) { sent, total ->
+                val outcome = TuneBudsManager.getInstance(context).installFirmware(tuneBudsImage, md5, version) { sent, total ->
                     val percent = (sent * 100 / total.coerceAtLeast(1)).toInt()
                     if (percent != lastPercent) {
                         lastPercent = percent
@@ -232,24 +263,62 @@ class AndroidCustomizationPlatform(context: Context) : CustomizationPlatform {
         }
     }
 
-    /** Downloads the bundle's Wi-Fi `.swu` from the firmware catalog (the Patched LED OTA path). */
-    private suspend fun fetchCatalogWifi(ref: WifiCatalogRef, dir: File, progress: (String) -> Unit): File {
-        progress("Downloading the Wi-Fi firmware (${ref.channel})…")
-        val info = GlassesDeviceInfoReader.readGlassesDeviceInfo()
-            ?: throw IllegalStateException("The glasses did not report their firmware versions")
-        val versions = InstalledFirmwareVersions(
-            wifiHardwareVersion = info.wifiHardwareVersion.orEmpty(),
-            wifiFirmwareVersion = info.wifiFirmwareVersion.orEmpty(),
-            bleHardwareVersion = info.hardwareVersion.orEmpty(),
-            bleFirmwareVersion = info.firmwareVersion.orEmpty(),
-        )
-        return when (val result = FirmwareClient(context).fetchCustomizationWifiFirmware(ref.channel, versions, ref.sha256, ref.size, dir)) {
-            is FirmwareResult.Ready -> result.file
-            is FirmwareResult.SubscriptionRequired -> throw IllegalStateException("${result.message} (plan: ${result.currentPlan})")
-            is FirmwareResult.NotAvailable -> throw IllegalStateException(result.message)
-            is FirmwareResult.DebugAccessRequired -> throw IllegalStateException(result.message)
-            is FirmwareResult.Error -> throw IllegalStateException(result.message)
+    /**
+     * EyeVue: the Bluetooth `.ufw` (JieLi RCSP) and/or the camera-chip image, in the bundle's order. Stops at the
+     * first part that does not finish and says what was installed and what to do next.
+     */
+    private suspend fun installEyevue(bundle: CustomFirmwareBundle, glasses: GlassesFirmwareInfo, progress: (String) -> Unit): String {
+        val manager = EyevueManager.getInstance(context)
+        val state = manager.state.value
+        val glassesModel = listOfNotNull(state.project, state.customer).joinToString("").ifBlank { null }
+        EyevueCameraInstallCheck.modelMismatch(bundle.baseModelCode, glassesModel)?.let { throw IllegalStateException(it) }
+        if (bundle.camera != null) {
+            progress("Keep the glasses switched on, charged and next to the phone until the update finishes.")
         }
+        val outcome = EyevueBundleSequence.run(bundle.eyevueOrder) { part ->
+            when (part) {
+                EyevueBundlePart.BLUETOOTH -> {
+                    progress("Bluetooth part: sending the firmware to the EyeVue glasses…")
+                    val result = manager.installRcspFirmware(bundle.requireBle().bytes) { progress("Bluetooth part: $it") }
+                    if (result.startsWith("ok")) {
+                        EyevuePartOutcome.Done("Bluetooth part installed (${result.removePrefix("ok: ")}); the glasses restarted with it.")
+                    } else {
+                        EyevuePartOutcome.Failed(result.removePrefix("error: "))
+                    }
+                }
+                EyevueBundlePart.CAMERA -> {
+                    // The status line is read out by TalkBack: send the sending progress in quarter steps only.
+                    var announced = -100
+                    EyevueCameraFirmwareInstaller(context, manager).install(
+                        part = bundle.camera ?: return@run EyevuePartOutcome.Failed("The bundle has no camera image."),
+                        cameraVersion = glasses.wifiFirmwareVersion,
+                        cameraVersionAfter = bundle.cameraVersionAfter,
+                        holdsGlassesSession = false,
+                        cancelRequested = { false },
+                    ) { step ->
+                        val percent = step.percent
+                        if (step.stage != EyevueCameraStage.SENDING || percent == null || percent >= announced + 25 || percent == 100) {
+                            if (percent != null) announced = percent
+                            progress(EyevueCameraFirmwareInstaller.describe(step))
+                        }
+                    }
+                }
+            }
+        }
+        if (!outcome.success) throw IllegalStateException(outcome.message)
+        return "Installed. ${outcome.message}"
+    }
+
+    /** Reads the separately sent Wi-Fi `.swu` and checks it is the one this bundle was built for (size + SHA-256). */
+    private suspend fun separateWifiFile(bundle: CustomFirmwareBundle, wifiRef: String): ByteArray {
+        val expected = bundle.wifiCatalog
+            ?: throw IllegalStateException("This firmware file does not say which Wi-Fi file it needs. Contact support.")
+        val document = readDocument(wifiRef)
+        if (!document.name.endsWith(".swu", ignoreCase = true)) throw IllegalStateException("Choose the .swu file (${document.name} is not one).")
+        if (document.bytes.size.toLong() != expected.size || !sha256Hex(document.bytes).equals(expected.sha256, ignoreCase = true)) {
+            throw IllegalStateException("That Wi-Fi file does not belong to this build. Choose the .swu we sent with it.")
+        }
+        return document.bytes
     }
 
     companion object {

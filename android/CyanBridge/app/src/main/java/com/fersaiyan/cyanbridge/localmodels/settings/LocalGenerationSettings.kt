@@ -40,6 +40,8 @@ data class LocalGenerationSettings(
     val cpuThreads: Int,
     val gpuLayers: Int,
     val modelRuntime: LocalModelRuntime,
+    /** The user picked [computeBackend] in the model settings (else it follows [LocalBackendDefaults]). */
+    val computeBackendExplicit: Boolean = false,
 ) {
     companion object {
         const val MIN_MAX_TOKENS = 32
@@ -103,6 +105,8 @@ data class LocalGenerationSettings(
         fun defaultsFor(
             entry: LocalModelCatalogEntry?,
             profile: LocalModelPerformanceProfile = LocalModelPerformanceProfile.BALANCED,
+            /** The phone's RAM tier; 0 (unknown) keeps the GPU default for LiteRT-LM ([LocalBackendDefaults]). */
+            ramGb: Double = 0.0,
         ): LocalGenerationSettings {
             val baseCtx = entry?.contextSizeDefault ?: 4096
             val defaultRuntime = when (entry?.engine?.lowercase()) {
@@ -122,7 +126,12 @@ data class LocalGenerationSettings(
                 templateOverrideId = null,
                 experimentalStructuredJson = false,
                 // NPU-compiled packages run only on the NPU.
-                computeBackend = if (entry?.npuOnly == true) LocalComputeBackend.NPU_EXPERIMENTAL else LocalComputeBackend.GPU,
+                computeBackend = when {
+                    entry?.npuOnly == true -> LocalComputeBackend.NPU_EXPERIMENTAL
+                    // llama.cpp's Vulkan GPU path is experimental and opt-in; GGUF models start on the CPU.
+                    defaultRuntime == LocalModelRuntime.LLAMA_CPP -> LocalComputeBackend.CPU
+                    else -> LocalBackendDefaults.liteRt(ramGb)
+                },
                 cpuThreads = defaultCpuThreads(),
                 gpuLayers = -1,
                 modelRuntime = defaultRuntime,

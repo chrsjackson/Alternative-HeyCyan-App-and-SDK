@@ -12,6 +12,8 @@ import com.fersaiyan.cyanbridge.shared.prefs.set
 object ProSubscriptionAiPrefs {
     private const val AUDIO_MODELS_MAX_AGE_MS = 24 * 60 * 60 * 1000L
     private const val DEFAULT_MODEL = "auto"
+    /** The cheap models router: its id since 2.5.2, and the id older servers list it under. */
+    private val CHEAP_ROUTER_MODELS = setOf("cyanbridge/cheap", "openrouter/free")
     private const val LEGACY_FREE_GEMMA_MODEL = "google/gemma-4-26b-a4b-it:free"
     private const val GEMMA_MODEL = "google/gemma-4-26b-a4b-it"
     private const val MAX_SYSTEM_PROMPT_CHARS = 4000
@@ -29,6 +31,11 @@ object ProSubscriptionAiPrefs {
         }
     }
 
+    /**
+     * The Non-live model (stored as `requests_model`): chat, glasses photo/voice questions,
+     * transcription, tasks, automation, daily summary and nightly notes. Default "auto", the cheap
+     * models router.
+     */
     fun getRequestsModel(context: Context): String =
         normalizeModel(Ai.requestsModel[context])
 
@@ -36,35 +43,44 @@ object ProSubscriptionAiPrefs {
         Ai.requestsModel[context] = normalizeModel(model)
     }
 
-    private const val LIVE_MODEL = "google/gemini-3.1-flash-live-preview"
-
+    /**
+     * Glasses questions of an active Pro plan use the Non-live model; only a Live id stored as that
+     * model (never offered by the picker) still opens Live. Without an active plan questions never
+     * open Live by themselves (since 2.6.0): they answer locally, and Live starts only when asked for
+     * (the decision model's [live] route or the dashboard's Start Gemini Live button).
+     */
     fun shouldUseGeminiLiveForQuestions(isProActive: Boolean, questionsModel: String): Boolean {
-        if (!isProActive) return true
-        val normalized = normalizeModel(questionsModel)
-        // Any Live id: the server catalog's (gemini-3.8-live) as well as the one older builds saved.
-        return ProLiveModelChoice.isLiveModel(normalized) ||
-            normalized.equals(DEFAULT_MODEL, ignoreCase = true)
+        if (!isProActive) return false
+        return ProLiveModelChoice.isLiveModel(normalizeModel(questionsModel))
     }
 
-    fun getQuestionsModel(context: Context): String {
-        val stored = Ai.questionsModel[context]
-        // Default for multimodal (image/voice) is Gemini Live until user changes it manually in Pro settings
-        if (stored == null) return LIVE_MODEL
-        val normalized = normalizeModel(stored)
-        // Treat "auto" (legacy default) as Live for new installs, but respect explicit user choice of other vision models
-        return if (normalized.equals(DEFAULT_MODEL, ignoreCase = true)) LIVE_MODEL else normalized
+    /** Glasses photo/voice questions and transcription: the Non-live model. */
+    fun getQuestionsModel(context: Context): String = getRequestsModel(context)
+
+    /**
+     * The model a glasses question asks the relay for: [getQuestionsModel], except free cloud questions (no usable
+     * local model, no plan: FreeCloudRoute), which always use the cheap router, where the relay gives them.
+     */
+    fun questionsModelForRequest(context: Context): String =
+        if (com.fersaiyan.cyanbridge.ai.router.FreeCloudRoute.active(context)) DEFAULT_MODEL else getQuestionsModel(context)
+
+    /** Tasks, automation, daily summary and nightly notes: the Non-live model. */
+    fun getTasksModel(context: Context): String = getRequestsModel(context)
+
+    /**
+     * Settings ▸ Pro ▸ "Use my memory with cloud models" (off by default): only when on do cloud requests (the Pro relay,
+     * Tasker's Gemini) carry the user's memory: user facts, today's facts and summary, and memory search hits. The local
+     * model always gets it.
+     */
+    fun isMemoryForCloudEnabled(context: Context): Boolean = Ai.memoryForCloud[context]
+
+    fun setMemoryForCloud(context: Context, enabled: Boolean) {
+        Ai.memoryForCloud[context] = enabled
     }
 
-    fun setQuestionsModel(context: Context, model: String) {
-        Ai.questionsModel[context] = normalizeModel(model)
-    }
-
-    fun getTasksModel(context: Context): String =
-        normalizeModel(Ai.tasksModel[context])
-
-    fun setTasksModel(context: Context, model: String) {
-        Ai.tasksModel[context] = normalizeModel(model)
-    }
+    /** Whether a request to [provider] may carry the user's memory. */
+    fun memoryAllowedFor(context: Context, provider: com.fersaiyan.cyanbridge.shared.settings.AgentProviderType): Boolean =
+        provider == com.fersaiyan.cyanbridge.shared.settings.AgentProviderType.LOCAL_AGENT || isMemoryForCloudEnabled(context)
 
     fun getSystemPrompt(context: Context): String {
         val stored = Ai.systemPrompt[context]
@@ -95,10 +111,30 @@ object ProSubscriptionAiPrefs {
 
     /**
      * True when the questions model can hear a recording, so glasses questions go to the relay as
-     * audio. Unknown (never fetched) means false: on-device STT first, as before.
+     * audio. Unknown (never fetched) means false for a paid plan: on-device STT first, as before.
+     *
+     * Free cloud questions ([freeCloud], FreeCloudRoute) always ask the cheap router
+     * ([questionsModelForRequest]), which hears audio: while the relay's list is unknown (fetched without waiting
+     * at the question's start) they count it as audio-capable. Unknown used to mean "not audio" there, which sent
+     * the first free cloud voice question's recording to the local model and loaded it (moto g05 2026-12-08, bug B).
      */
-    fun questionsModelHearsAudio(context: Context): Boolean {
-        val ids = Ai.audioCapableModels[context] ?: return false
-        return normalizeModel(getQuestionsModel(context)).lowercase() in ids
+    fun questionsModelHearsAudio(
+        context: Context,
+        freeCloud: Boolean = com.fersaiyan.cyanbridge.ai.router.FreeCloudRoute.active(context),
+    ): Boolean = hearsAudio(
+        audioCapableModels = Ai.audioCapableModels[context],
+        questionsModel = if (freeCloud) DEFAULT_MODEL else getQuestionsModel(context),
+        freeCloud = freeCloud,
+    )
+
+    /** [questionsModelHearsAudio] without Android: [audioCapableModels] null = the relay's list was never fetched. */
+    internal fun hearsAudio(audioCapableModels: Set<String>?, questionsModel: String, freeCloud: Boolean): Boolean {
+        val model = normalizeModel(questionsModel).lowercase()
+        // "auto" (the default) and both router ids are the cheap models router; it hears audio when
+        // the server lists it under either id.
+        val router = model == DEFAULT_MODEL || model in CHEAP_ROUTER_MODELS
+        val ids = audioCapableModels ?: return freeCloud && router
+        if (router) return CHEAP_ROUTER_MODELS.any { it in ids }
+        return model in ids
     }
 }

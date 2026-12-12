@@ -9,6 +9,7 @@ import android.util.Log
 import android.widget.Toast
 import com.fersaiyan.cyanbridge.agent.LocalAgentPrefs as AutomationPrefs
 import com.fersaiyan.cyanbridge.agent.ProSubscriptionAiPrefs
+import com.fersaiyan.cyanbridge.agent.ProSubscriptionPrefs
 import com.fersaiyan.cyanbridge.agent.ProSubscriptionRelayClient
 import com.fersaiyan.cyanbridge.ai.AiQuestionForegroundService
 import com.fersaiyan.cyanbridge.ai.AiWakeWordPreferences
@@ -16,7 +17,12 @@ import com.fersaiyan.cyanbridge.ai.image.ImageQuestionSource
 import com.fersaiyan.cyanbridge.ai.image.ImageQuestionSourcePolicy
 import com.fersaiyan.cyanbridge.ai.image.ImageThumbnailQuality
 import com.fersaiyan.cyanbridge.ai.router.AssistantTestKind
+import com.fersaiyan.cyanbridge.ai.router.AssistantTestReadiness
 import com.fersaiyan.cyanbridge.ai.router.QuestionRoutingPrefs
+import com.fersaiyan.cyanbridge.shared.settings.QuestionRoutingMode
+import com.fersaiyan.cyanbridge.ai.router.RelayPrepare
+import com.fersaiyan.cyanbridge.ai.router.FreeCloudOffer
+import com.fersaiyan.cyanbridge.ai.router.FreeCloudRoute
 import com.fersaiyan.cyanbridge.ai.vision.ImageQuestionDefaults
 import com.fersaiyan.cyanbridge.ai.vision.ImageQuestionPreferences
 import com.fersaiyan.cyanbridge.bridge.core.DisplayCommand
@@ -25,6 +31,7 @@ import com.fersaiyan.cyanbridge.devices.DeviceProfileStore
 import com.fersaiyan.cyanbridge.devices.eyevue.EyevueManager
 import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
 import com.fersaiyan.cyanbridge.localmodels.provider.LocalModelsProvider
+import com.fersaiyan.cyanbridge.localmodels.readiness.ProOfferNotice
 import com.fersaiyan.cyanbridge.localmodels.session.LocalModelLoadAnnouncer
 import com.fersaiyan.cyanbridge.shared.ai.GlassesAssistantRoute
 import com.fersaiyan.cyanbridge.shared.ai.GlassesAssistantRoutingPolicy
@@ -34,6 +41,9 @@ import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import com.fersaiyan.cyanbridge.shared.devices.GlassesFamilyProfile
 import com.fersaiyan.cyanbridge.shared.devices.GlassesFamilyProfiles
 import com.fersaiyan.cyanbridge.shared.glasses.GlassesAssistantMode
+import com.fersaiyan.cyanbridge.shared.localmodels.LocalModelReadiness
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticEvents
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticSubsystem
 import com.fersaiyan.cyanbridge.ui.main.GlassesSessionGuard
 import com.fersaiyan.cyanbridge.ui.main.assistantSetupBlockingMessage
 import com.oudmon.ble.base.communication.LargeDataHandler
@@ -93,9 +103,19 @@ internal class GlassesQuestions private constructor(context: Context) : Question
         speaker = speaker,
         scope = { scope },
         languageTag = ::languageTag,
-        deviceAudio = { selectedProfile().audio },
+        deviceAudio = {
+            val profile = selectedProfile()
+            // HeyCyan A/B (debug): questions record from the glasses' own stream, SCO as fallback.
+            if ((profile.deviceClass == com.fersaiyan.cyanbridge.shared.devices.DeviceClass.HEY_CYAN &&
+                    com.fersaiyan.cyanbridge.devices.heycyan.HeyCyanLinkTuning.bleMicrophone()) ||
+                (profile.deviceClass == com.fersaiyan.cyanbridge.shared.devices.DeviceClass.TUNEBUDS &&
+                    com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsLinkTuning.glassesMicrophone())
+            ) profile.audio.copy(questionInput = com.fersaiyan.cyanbridge.shared.devices.GlassesAudioInput.VENDOR_PCM_STREAM)
+            else profile.audio
+        },
         onQuestionRecorded = ::armLocalModelLoadCue,
         audioGoesToModel = { voice.questionAudioGoesToModel() },
+        onCaptureStarted = ::warmRelayForQuestion,
     )
     private val providers: AssistantProviderQueries = AssistantProviderQueries({ context }, ::languageTag)
     private val live: GeminiLiveQuestions = GeminiLiveQuestions(this, speaker, ::currentRoute, ::languageTag)
@@ -144,15 +164,30 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     )
 
     init {
-        speaker.answerShown = ::showAnswerOnDisplay
+        speaker.answerShown = { text ->
+            showAnswerOnDisplay(text)
+            // Accessible mode's "Last answer" and "All answers" (a repeat of the same text is merged).
+            com.fersaiyan.cyanbridge.shared.assistant.AssistantAnswerLog.record(text)
+        }
         SpokenSystemTurnPrimer.registerPackageWatcher(appContext)
+        com.fersaiyan.cyanbridge.localagent.memory.LocalAgentMemoryStore.onSpokenMemoryWritten = SpokenSystemTurnPrimer::onMemoryChanged
     }
 
     /**
      * Primes the current decision system turn (with or without [phone]) in the loaded local model, in the background
      * (SpokenSystemTurnPrimer). A question in flight runs first.
      */
+    /** As [primeSpokenSystemTurn], waiting for it (the preparation step saves the CPU prime to disk this way). */
+    suspend fun primeSpokenSystemTurnNow() {
+        runCatching {
+            com.fersaiyan.cyanbridge.localmodels.provider.LocalModelsProvider()
+                .primeSpokenSystemTurn(appContext, providers.spokenDecisionSystemTurn())
+        }.onFailure { Log.w("SpokenSystemTurn", "System turn not primed: ${it.message}") }
+    }
+
     fun primeSpokenSystemTurn() {
+        // Free cloud chosen on the weak-phone screen: a model the chat or a plugin loaded is not primed for questions.
+        if (com.fersaiyan.cyanbridge.ai.router.FreeCloudRoute.loadDeferred(appContext)) return
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
                 com.fersaiyan.cyanbridge.localmodels.provider.LocalModelsProvider()
@@ -203,10 +238,31 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     // Routing state
     // ---------------------------------------------------------------------------------------------
 
+    /**
+     * Pro answers come from the relay: prepare it (check, ticket, connection) while the question is recorded or shot.
+     * A free cloud question (no usable local model, no plan) first makes sure the relay account exists and brings the
+     * day's download/trial offer (FreeCloudOffer).
+     */
+    override fun warmRelayForQuestion() {
+        if (currentRoute() != GlassesAssistantRoute.PRO) return
+        if (!FreeCloudRoute.active(appContext)) {
+            RelayPrepare.start(appContext)
+            return
+        }
+        DiagnosticEvents.info(DiagnosticSubsystem.QUESTION, "free cloud question")
+        processScope.launch(Dispatchers.IO) {
+            if (FreeCloudRoute.ensureAccount(appContext)) RelayPrepare.start(appContext)
+        }
+        FreeCloudOffer.onFreeQuestion(appContext, host?.activity)
+    }
+
+    /** [FreeCloudRoute]: without a usable local model and a paid plan, glasses questions use the free cloud questions. */
     fun currentRoute(): GlassesAssistantRoute =
         GlassesAssistantRoutingPolicy.resolve(
             mode = assistantMode,
             customProvider = AutomationPrefs.getProviderType(context),
+            proActive = ProSubscriptionPrefs.isActiveLocally(context),
+            freeCloud = FreeCloudRoute.active(appContext),
         )
 
     fun selectedProfile(): GlassesFamilyProfile = GlassesFamilyProfiles.forClass(DeviceProfileStore.selectedClass(appContext))
@@ -235,13 +291,32 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
     /** The dashboard's Test voice button (also the MemoMind and Mentra buttons while the screen exists). */
     fun startVoiceQuestionFromUi() {
-        if (host?.showAssistantSetupIfNeeded(AssistantTestKind.VOICE) == true) return
-        voice.triggerAssistantVoiceQuery()
+        if (host?.showAssistantSetupIfNeeded(AssistantTestKind.VOICE) == true) {
+            announceSetupIssue(AssistantTestKind.VOICE, offerPro = false)
+            return
+        }
+        askVoiceQuestion()
+    }
+
+    /**
+     * A spoken question from a button: the decision model (SMART) when the answering model hears the
+     * recording, like the wake word, else the Classic transcript route.
+     */
+    private fun askVoiceQuestion() {
+        if (QuestionRoutingPrefs.mode(appContext) != QuestionRoutingMode.CLASSIC && voice.questionAudioGoesToModel()) {
+            Log.i("AIHijack", "Spoken decision question from a button (provider=${voice.spokenQuestionProvider()})")
+            voice.triggerSpokenDecisionQuestion()
+        } else {
+            voice.triggerAssistantVoiceQuery()
+        }
     }
 
     /** The dashboard's Test image button. */
     fun startImageQuestionFromUi() {
-        if (host?.showAssistantSetupIfNeeded(AssistantTestKind.IMAGE) == true) return
+        if (host?.showAssistantSetupIfNeeded(AssistantTestKind.IMAGE) == true) {
+            announceSetupIssue(AssistantTestKind.IMAGE, offerPro = false)
+            return
+        }
         if (external.showImageRequirementsWarningIfNeeded()) return
         imageCapture.handleGlassesImageButtonPressed(
             triggerCapture = true,
@@ -257,7 +332,7 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     fun askByVoiceInBackground(source: String) {
         processScope.launch {
             Log.i("AIHijack", "Background voice question source=$source screen=${host != null}")
-            if (!blockedInBackground(AssistantTestKind.VOICE)) voice.triggerAssistantVoiceQuery()
+            if (!blockedInBackground(AssistantTestKind.VOICE, source)) runOnUiThread { askVoiceQuestion() }
         }
     }
 
@@ -265,7 +340,7 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     fun askAboutPhotoInBackground(source: String, photo: QuestionPhotoSource) {
         processScope.launch {
             Log.i("AIHijack", "Background image question source=$source screen=${host != null}")
-            if (blockedInBackground(AssistantTestKind.IMAGE) || external.showImageRequirementsWarningIfNeeded()) return@launch
+            if (blockedInBackground(AssistantTestKind.IMAGE, source) || external.showImageRequirementsWarningIfNeeded()) return@launch
             imageCapture.handleGlassesImageButtonPressed(
                 triggerCapture = true,
                 sourceTag = "${source}_button",
@@ -276,12 +351,36 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     }
 
     /** The speech engine is ready, and the route needs no setup the user must do on the screen. */
-    private suspend fun blockedInBackground(kind: AssistantTestKind): Boolean {
+    private suspend fun blockedInBackground(kind: AssistantTestKind, source: String): Boolean {
         if (!speaker.awaitStarted()) Log.w("AIHijack", "Speech engine not ready for the background question")
         val screen = host
-        if (screen != null) return screen.showAssistantSetupIfNeeded(kind)
+        if (screen != null) {
+            if (!screen.showAssistantSetupIfNeeded(kind)) return false
+            announceSetupIssue(kind, offerPro = true)
+            return true
+        }
         val message = assistantSetupBlockingMessage(appContext, currentRoute(), kind) ?: return false
         Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+        announceSetupIssue(kind, offerPro = true)
+        return true
+    }
+
+    /**
+     * A question that can't run because the local model isn't ready (downloading, being prepared, failed, missing,
+     * or this phone can't run one): the glasses say so and the question waits. Without a paid plan, glasses questions
+     * with no usable model use free cloud instead ([currentRoute], FreeCloudRoute, since 2.6.1), so what reaches here is
+     * mostly a model's first preparation. On a phone that can't run a model, [offerPro] posts the Pro offer
+     * (ProOfferNotice). Returns true when the question is blocked.
+     */
+    private fun announceSetupIssue(kind: AssistantTestKind, offerPro: Boolean): Boolean {
+        val issue = AssistantTestReadiness.blockingIssue(appContext, currentRoute(), kind) ?: return false
+        Log.i("AIHijack", "Question blocked (${issue.readiness ?: issue.title}); telling the glasses")
+        val language = languageTag()
+        issue.spokenCue(language)?.let { cue ->
+            Log.i("AIHijack", "Setup cue: $cue")
+            speaker.speak(text = cue, languageTag = language, utteranceId = "local_model_not_ready_${System.nanoTime()}")
+        }
+        if (offerPro && issue.readiness == LocalModelReadiness.Unsupported) ProOfferNotice.show(appContext)
         return true
     }
 
@@ -291,18 +390,15 @@ internal class GlassesQuestions private constructor(context: Context) : Question
         val route = AiWakeWordPreferences.route(appContext)
         Log.i("AIHijack", "AI wake activation source=$source route=$route")
         runOnUiThread {
-            if (source == "eyevue") {
-                EyevueManager.getInstance(appContext).stopVoiceRecognition()
-            } else if (source == "tunebuds") {
-                // The phone answers; close the AI chat the glasses opened on their wake word.
-                com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager.getInstance(appContext).closeAiChat()
-            } else {
-                stopGlassesAiAudio("$source wake-word route")
-            }
+            releaseGlassesWake(source)
+            val wakeQuestion = AssistantQuestionRouting.wakeQuestion(route, QuestionRoutingPrefs.mode(appContext), voice::questionAudioGoesToModel)
+            // The same setup check as the other entry points: a local model that isn't ready makes the glasses say so.
+            val kind = if (wakeQuestion == WakeQuestion.IMAGE_QUESTION) AssistantTestKind.IMAGE else AssistantTestKind.VOICE
+            if (announceSetupIssue(kind, offerPro = true)) return@runOnUiThread
             // A voice question goes to the decision model whenever the answering model hears audio
             // (local Gemma 4, or an audio-capable Pro model); Settings > Question routing = Classic forces
             // the transcript router. A photo-mapped wake keeps the photo flow: photo + recording, no decision.
-            when (AssistantQuestionRouting.wakeQuestion(route, QuestionRoutingPrefs.mode(appContext), voice::questionAudioGoesToModel)) {
+            when (wakeQuestion) {
                 WakeQuestion.SPOKEN_DECISION -> {
                     Log.i("AIHijack", "Spoken decision question (route=$route provider=${voice.spokenQuestionProvider()})")
                     voice.triggerSpokenDecisionQuestion()
@@ -319,6 +415,48 @@ internal class GlassesQuestions private constructor(context: Context) : Question
         }
     }
 
+    /** The phone answers a wake: end what the glasses started on their own (EyeVue recognition, TuneBuds AI chat). */
+    private fun releaseGlassesWake(source: String) {
+        when (source) {
+            "eyevue" -> EyevueManager.getInstance(appContext).stopVoiceRecognition()
+            // The phone answers; close the AI chat the glasses opened on their wake word.
+            "tunebuds" -> com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager.getInstance(appContext).closeAiChat()
+            else -> stopGlassesAiAudio("$source wake-word route")
+        }
+    }
+
+    /**
+     * A wake (AI button or wake word) from glasses whose events arrive in the family manager (TuneBuds, EyeVue)
+     * while the main screen does not exist: Android destroyed it, or the user swiped the app away while the
+     * connection stayed. Same routing as [handleAiWakeWordActivation], through the background entry points
+     * (setup problems as a spoken cue and a toast). [photo] takes the family's AI photo for a photo-mapped wake.
+     */
+    fun handleWakeInBackground(source: String, photo: () -> QuestionPhotoSource) {
+        val route = AiWakeWordPreferences.route(appContext)
+        val wakeQuestion = AssistantQuestionRouting.wakeQuestion(route, QuestionRoutingPrefs.mode(appContext), voice::questionAudioGoesToModel)
+        Log.i("AIHijack", "Background wake source=$source route=$route question=$wakeQuestion")
+        DiagnosticEvents.info(
+            DiagnosticSubsystem.QUESTION,
+            "glasses wake without screen",
+            mapOf("source" to source, "question" to wakeQuestion.name),
+        )
+        runOnUiThread { releaseGlassesWake(source) }
+        val tag = "${source}_wake_word"
+        when (wakeQuestion) {
+            WakeQuestion.IMAGE_QUESTION -> askAboutPhotoInBackground(tag, photo())
+            WakeQuestion.SPOKEN_DECISION, WakeQuestion.VOICE_QUESTION -> processScope.launch {
+                if (blockedInBackground(AssistantTestKind.VOICE, tag)) return@launch
+                runOnUiThread {
+                    if (wakeQuestion == WakeQuestion.SPOKEN_DECISION) voice.triggerSpokenDecisionQuestion()
+                    else voice.triggerAssistantVoiceQuery()
+                }
+            }
+        }
+    }
+
+    /** The dashboard's Start Gemini Live button (also offered where no local model runs). */
+    fun startLiveNow() = live.startNow()
+
     /** Debug builds: the glasses' AI photo button as instrumentation fires it. */
     fun debugPhotoButton() {
         imageCapture.handleGlassesImageButtonPressed(
@@ -330,6 +468,8 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
     /** HeyCyan's 0x02 notification: the AI photo is ready on the glasses. */
     fun onHeyCyanPhotoReady(payload: ByteArray) {
+        // The glasses' AI photo button is a photo question: the same setup check as the other entry points.
+        if (host?.isAiHijackEnabled != false && announceSetupIssue(AssistantTestKind.IMAGE, offerPro = true)) return
         imageCapture.onHeyCyanPhotoReady(
             payload = payload,
             isAiHijackEnabled = host?.isAiHijackEnabled ?: true,
@@ -394,7 +534,7 @@ internal class GlassesQuestions private constructor(context: Context) : Question
         Log.i("AIHijack", "Cancelling local streaming speech: $reason")
         streaming.cancelActiveStreamingResponse()
         CoroutineScope(Dispatchers.IO).launch {
-            LocalModelsProvider().cancelGeneration()
+            LocalModelsProvider().cancelGeneration(com.fersaiyan.cyanbridge.localmodels.provider.LocalGenerationOwner.QUESTION)
         }
     }
 
@@ -417,6 +557,8 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     }
 
     override fun begin(status: String) {
+        // Listening plugins pause until the question is over (its answer spoken, its follow-up window closed).
+        com.fersaiyan.cyanbridge.plugins.PluginQuestionPause.acquire(com.fersaiyan.cyanbridge.shared.plugins.QuestionPluginPause.QUESTION)
         AiQuestionForegroundService.start(context, status)
         // Which Pro models hear audio (relay /models), refreshed daily without delaying this question.
         if (currentRoute() == GlassesAssistantRoute.PRO && ProSubscriptionAiPrefs.audioCapableModelsStale(context)) {
@@ -429,6 +571,7 @@ internal class GlassesQuestions private constructor(context: Context) : Question
     override fun finish() {
         LocalModelLoadAnnouncer.shared.disarm()
         AiQuestionForegroundService.stop(context)
+        com.fersaiyan.cyanbridge.plugins.PluginQuestionPause.release(com.fersaiyan.cyanbridge.shared.plugins.QuestionPluginPause.QUESTION)
     }
 
     /**
@@ -464,11 +607,73 @@ internal class GlassesQuestions private constructor(context: Context) : Question
      * Asks the wearer [prompt] (spoken as the cue, after the beep) and returns the transcribed answer, with the same
      * microphone route and "Answer only my voice" check as a question. Another voice or silence gives null.
      */
-    suspend fun askShortAnswer(prompt: String, timeoutMs: Long = 8_000L): String? {
-        val captured = microphone.capture(timeoutMs, voiceOnly = true, transcribe = true, cue = prompt)
+    suspend fun askShortAnswer(prompt: String, timeoutMs: Long = 8_000L): String? = askShortAnswerCaptured(prompt, timeoutMs).text
+
+    /** A short spoken answer: its transcript, or why there is none ([blockedByVoiceFilter]: another voice answered). */
+    data class ShortAnswer(val text: String?, val blockedByVoiceFilter: Boolean, val error: String?)
+
+    /** Like [askShortAnswer], but tells "another voice answered" (the "Answer only my voice" filter) from silence. */
+    suspend fun askShortAnswerCaptured(prompt: String, timeoutMs: Long = 8_000L): ShortAnswer {
+        val captured = microphone.capture(timeoutMs, voiceOnly = true, transcribe = true, cue = prompt, announceModelLoad = false)
+        var text = captured.text?.takeIf { captured.error == null && it.isNotBlank() }
+        // No on-device recognizer for this language (common on phones without Google's speech pack): Parakeet when
+        // installed, else the Pro relay, instead of silently treating the answer as "describe my surroundings".
+        if (text == null && captured.error == null) captured.audioPath?.let { text = fallbackTranscript(java.io.File(it)) }
         captured.audioPath?.let(microphone::deleteRecording)
-        return captured.text?.takeIf { captured.error == null && it.isNotBlank() }
+        val notWearer = ImageQuestionDefaults.notWearerCueForLanguage(ImageQuestionPreferences.get(appContext).appLanguageTag)
+        return ShortAnswer(
+            text = text,
+            blockedByVoiceFilter = captured.error != null && captured.error == notWearer,
+            error = captured.error,
+        )
     }
+
+    /**
+     * The wearer's spoken reply to a prompt the caller already spoke (Local Agent and Studio Bridge approvals, with
+     * "Answer only my voice" on): beep, record on the question microphone and route, the speaker check
+     * (flow=approval), then the on-device transcript (Android's on-device recognizer on Android 13+, else Parakeet).
+     * Nothing leaves the phone. Another voice gives [ShortAnswer.blockedByVoiceFilter] and no text.
+     */
+    suspend fun recordApprovalReply(timeoutMs: Long): ShortAnswer {
+        val captured = microphone.capture(
+            timeoutMs, voiceOnly = true, transcribe = true, cue = QuestionMicrophone.NO_CUE,
+            announceModelLoad = false, flow = "approval",
+        )
+        var text = captured.text?.takeIf { captured.error == null && it.isNotBlank() }
+        if (text == null && captured.error == null) captured.audioPath?.let { text = fallbackTranscript(java.io.File(it), allowRelay = false) }
+        captured.audioPath?.let(microphone::deleteRecording)
+        val notWearer = ImageQuestionDefaults.notWearerCueForLanguage(ImageQuestionPreferences.get(appContext).appLanguageTag)
+        return ShortAnswer(text = text, blockedByVoiceFilter = captured.error != null && captured.error == notWearer, error = captured.error)
+    }
+
+    /** True when a recorded reply can be transcribed on this phone ([recordApprovalReply]); takes up to ~3 s. */
+    suspend fun canTranscribeRepliesOnDevice(): Boolean {
+        val language = languageTag()
+        if (com.fersaiyan.cyanbridge.ai.transcription.parakeet.ParakeetTranscriptionProvider(appContext, NoTranscription).willUseParakeet(language)) return true
+        return com.fersaiyan.cyanbridge.ai.transcription.OfflineQuestionTranscriber(appContext).installedLocale(language) != null
+    }
+
+    private suspend fun fallbackTranscript(audio: java.io.File, allowRelay: Boolean = true): String? = kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+        runCatching {
+            val language = languageTag()
+            val relay = com.fersaiyan.cyanbridge.ai.transcription.RelayAudioTranscriptionProvider(appContext)
+            // Without the relay (spoken approvals) a Parakeet failure gives no transcript instead of an upload.
+            val local = com.fersaiyan.cyanbridge.ai.transcription.parakeet.ParakeetTranscriptionProvider(
+                appContext, if (allowRelay) relay else NoTranscription,
+            )
+            when {
+                local.willUseParakeet(language) -> local.transcribe(audio, "audio/wav", language)
+                allowRelay && currentRoute() == GlassesAssistantRoute.PRO -> relay.transcribe(audio, "audio/wav", language)
+                else -> null
+            }
+        }.onFailure { Log.w("ImageQuestionAudio", "Short answer fallback transcription failed: ${it.message}") }
+            .getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * A question is being recorded, decided, photographed or answered (Walking Aid holds its narration meanwhile).
+     */
+    fun isQuestionActive(): Boolean = microphone.isCapturing || voice.isActive() || isImageQuestionWorkActive()
 
     companion object {
         @Volatile private var instance: GlassesQuestions? = null
@@ -480,6 +685,12 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
         private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
+}
+
+/** A transcription fallback that transcribes nothing (no upload). */
+private object NoTranscription : com.fersaiyan.cyanbridge.ai.transcription.TranscriptionProvider {
+    override val name: String = "none"
+    override suspend fun transcribe(audioFile: java.io.File, mimeType: String, language: String?): String = ""
 }
 
 /**

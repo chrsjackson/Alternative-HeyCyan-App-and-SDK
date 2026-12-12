@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -27,8 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -137,6 +140,14 @@ private fun ReadyContent(state: GlassesCustomizationUiState, actions: GlassesCus
         if (state.showMuteShutter) {
             SwitchRow(stringResource(Res.string.customization_mute_shutter), state.muteShutter, "customization_shutter_toggle", actions::setMuteShutter)
         }
+        CaptureCueNotice(
+            showAttestation = state.capturesCue,
+            attested = state.accessibilityAttested,
+            onAttestedChange = actions::setAccessibilityAttested,
+            country = state.attestedCountry,
+            onCountryChange = actions::setAttestedCountry,
+            testTagPrefix = "customization_capture_cue",
+        )
     }
     if (state.wakeSupported) {
         SectionTitle(stringResource(Res.string.customization_wake_word))
@@ -249,6 +260,15 @@ private fun BuildsAndInstall(state: GlassesCustomizationUiState, actions: Glasse
                 job.baseNote?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("customization_job_base_$index"))
                 }
+                job.requestCode?.let {
+                    SelectionContainer {
+                        Text(
+                            stringResource(Res.string.customization_request_code, it),
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.testTag("customization_job_code_$index"),
+                        )
+                    }
+                }
             }
             if (job.active) {
                 TextButton(onClick = { actions.cancelJob(job.id) }, modifier = Modifier.testTag("customization_job_cancel_$index"), shapes = ButtonDefaults.shapes()) {
@@ -265,7 +285,14 @@ private fun BuildsAndInstall(state: GlassesCustomizationUiState, actions: Glasse
         shapes = ButtonDefaults.shapes(),
     ) { Text(stringResource(Res.string.customization_install)) }
     if (state.installing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-    state.installStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("customization_install_status")) }
+    state.installStatus?.let {
+        // Announced as it changes, so TalkBack users hear each install step and the result.
+        Text(
+            it,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.testTag("customization_install_status").semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
 }
 
 @Composable

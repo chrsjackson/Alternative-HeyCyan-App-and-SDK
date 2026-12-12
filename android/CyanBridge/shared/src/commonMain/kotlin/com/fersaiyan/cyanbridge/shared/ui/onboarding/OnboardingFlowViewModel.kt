@@ -5,6 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import com.fersaiyan.cyanbridge.localmodels.catalog.LocalModelCatalogRepository
+import com.fersaiyan.cyanbridge.shared.accessibility.AccessibleMode
+import com.fersaiyan.cyanbridge.shared.accessibility.UsagePurpose
+import com.fersaiyan.cyanbridge.shared.accessibility.UsagePurposePreferences
 import com.fersaiyan.cyanbridge.shared.accessibility.VisionAssistancePreferences
 import com.fersaiyan.cyanbridge.shared.format.formatFixed
 import com.fersaiyan.cyanbridge.shared.platform.PlatformPreferences
@@ -18,7 +21,7 @@ enum class OnboardingStep {
     VOICE_QUESTIONS,
     /** AutoDiary, Auto Audio, Local Agent and Pro live in the Plugins tab. */
     OPTIONAL_FEATURES,
-    /** Speaker-profile recording; the speaker model ships only in the Android app. */
+    /** Speaker-profile recording ("Teach CyanBridge your voice"). */
     VOICE_ENROLLMENT,
     FINISH,
 }
@@ -26,7 +29,7 @@ enum class OnboardingStep {
 /**
  * What a platform's setup can include. Android's OnboardingFeatureDestination shows
  * GLASSES_CONNECTION, LOCAL_MODEL, OPTIONAL_FEATURES, VOICE_ENROLLMENT and FINISH; iOS has no
- * Plugins tab, Tasker or speaker model, and asks for its voice permissions in one step.
+ * Plugins tab or Tasker, and asks for its voice permissions in one step before VOICE_ENROLLMENT.
  */
 data class OnboardingFeatures(
     val localModels: Boolean,
@@ -68,6 +71,8 @@ sealed interface OnboardingScreen {
 fun starterModelChoices(ramGb: Double): List<OnboardingChoice> {
     val recommendedId = LocalModelCatalogRepository.recommendedStarterForRam(ramGb)?.id
     return STARTER_MODEL_COPY.mapNotNull { (id, title, description) ->
+        // Only what this runtime lists: the Qwen3.5 0.8B LiteRT-LM package or, before LiteRT-LM 0.20.0, its GGUF.
+        if (!LocalModelCatalogRepository.isAvailable(id)) return@mapNotNull null
         val entry = LocalModelCatalogRepository.findById(id) ?: return@mapNotNull null
         OnboardingChoice(
             id = id,
@@ -83,7 +88,8 @@ fun starterModelChoices(ramGb: Double): List<OnboardingChoice> {
 private val STARTER_MODEL_COPY = listOf(
     Triple("gemma4-e2b-it-litert", "Gemma 4 E2B - Fast", "Fast local text, image, and audio understanding."),
     Triple("gemma4-e4b-it-litert", "Gemma 4 E4B - Slower but smarter", "Higher-quality local answers for devices with more memory."),
-    Triple("qwen3.5-0.8b-q4", "Qwen3.5 0.8B - Super small", "A compact, quick text model for lower-memory devices."),
+    Triple("qwen3.5-0.8b-litert", "Qwen3.5 0.8B - Super small", "Smaller download. Slower and less accurate than Gemma 4 E2B on most phones."),
+    Triple("qwen3.5-0.8b-q4", "Qwen3.5 0.8B - Super small", "Smaller download. Slower and less accurate than Gemma 4 E2B on most phones."),
 )
 
 /**
@@ -104,7 +110,14 @@ class OnboardingFlowViewModel(
     private var completed by mutableStateOf(isOnboardingCompleted(main, iosOnboarding))
     private var welcomeDone by mutableStateOf(false)
     private var stepIndex by mutableStateOf(0)
-    private var visionOffer by mutableStateOf(VisionAssistancePreferences.shouldOffer(vision, screenReaderRunning))
+    /** "How will you use CyanBridge?": asked to everyone during setup, then only when a screen reader comes on. */
+    private var visionOffer by mutableStateOf(
+        UsagePurposePreferences.shouldAsk(vision, setupCompleted = completed, screenReaderRunning = screenReaderRunning),
+    )
+
+    /** The option the purpose screen starts with. */
+    var purposeSelection: UsagePurpose? = UsagePurposePreferences.initialSelection(vision, screenReaderRunning)
+        private set
 
     var showBluetoothSkipWarning by mutableStateOf(false)
         private set
@@ -135,11 +148,23 @@ class OnboardingFlowViewModel(
 
     /** A screen reader came on (or was found at launch): offer vision assistance once, as on Android. */
     fun onScreenReaderChanged(running: Boolean) {
-        if (VisionAssistancePreferences.shouldOffer(vision, running)) visionOffer = true
+        if (VisionAssistancePreferences.shouldOffer(vision, running)) {
+            purposeSelection = purposeSelection ?: UsagePurpose.BLIND
+            visionOffer = true
+        }
     }
 
     fun answerVisionAssistance(enabled: Boolean) {
         VisionAssistancePreferences.setEnabled(vision, enabled)
+        visionOffer = false
+    }
+
+    /** The setup answer: blind and low vision turn accessible mode on (AccessibleMode follows at once). */
+    fun answerPurpose(purpose: UsagePurpose) {
+        UsagePurposePreferences.choose(vision, purpose)
+        AccessibleMode.applyPurposeAppearance(purpose)
+        AccessibleMode.refresh()
+        purposeSelection = purpose
         visionOffer = false
     }
 

@@ -17,6 +17,9 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+/** Adaptive's media.config read: past the glasses' 5 s media-index wait, so a closed/500 answer is seen as such. */
+private const val MEDIA_CONFIG_READ_TIMEOUT_MS = 6_000
+
 /**
  * Media-sync HTTP over the glasses link: the official (system-routed), custom (P2P network,
  * then VPN-safe sockets) and adaptive route variants; custom and adaptive transfers force the
@@ -59,7 +62,7 @@ internal class GlassesP2pNetwork(
                     readAdaptiveMediaConfigConnection(connection, route)
                 }
                 AdaptiveHttpRoute.LOCAL_ADDRESS -> {
-                    val client = vpnSafeHttpClient(connectTimeoutMs = 3_000, readTimeoutMs = 4_000)
+                    val client = vpnSafeHttpClient(connectTimeoutMs = 3_000, readTimeoutMs = MEDIA_CONFIG_READ_TIMEOUT_MS)
                         ?: return AdaptiveMediaConfigFetch(failureDetail = "P2P local address unavailable")
                     val request = okhttp3.Request.Builder()
                         .url(url)
@@ -129,7 +132,7 @@ internal class GlassesP2pNetwork(
         return try {
             connection.requestMethod = "GET"
             connection.connectTimeout = 3_000
-            connection.readTimeout = 4_000
+            connection.readTimeout = MEDIA_CONFIG_READ_TIMEOUT_MS
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("Connection", "close")
             val status = connection.responseCode
@@ -216,7 +219,7 @@ internal class GlassesP2pNetwork(
                 val primary = vpnHardenedRoute(AdaptiveHttpRoute.P2P_NETWORK, connectTimeoutMs, readTimeoutMs)
                 return httpGetViaAdaptiveRoute(url, customDownloadRoutes(primary), connectTimeoutMs, readTimeoutMs, onStream)
             }
-            GlassesSyncFlow.OFFICIAL_HEYCYAN -> Unit
+            GlassesSyncFlow.OFFICIAL_HEYCYAN, GlassesSyncFlow.HOTSPOT -> Unit
         }
         if (downloadFlowMode() == GlassesSyncFlow.OFFICIAL_HEYCYAN) {
             return try {

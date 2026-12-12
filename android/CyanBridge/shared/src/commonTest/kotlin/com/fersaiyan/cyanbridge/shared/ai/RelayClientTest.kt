@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /** Pins the relay requests and replies the Android app has always sent and accepted. */
@@ -28,8 +29,8 @@ class RelayClientTest {
         headers = mapOf("Accept-Language" to "pt-BR", "Authorization" to "Bearer tok"),
     )
 
-    private fun client(transport: HttpTransport, caps: RelayCapabilitiesCache? = null, clock: () -> Long = { 0L }) =
-        RelayClient(settings, transport, caps, clock = clock, sleep = {})
+    private fun client(transport: HttpTransport, clock: () -> Long = { 0L }) =
+        RelayClient(settings, transport, clock = clock, sleep = {})
 
     @Test
     fun chatSendsSystemMessageBackendAndTrimmedModel() = runTest {
@@ -140,41 +141,6 @@ class RelayClientTest {
     }
 
     @Test
-    fun mediaIsReadAfterTheCapabilityCheck() = runTest {
-        val transport = FakeTransport { ok("""{"capabilities":{"image_query":false}}""") }
-        val caps = RelayCapabilitiesCache(transport) { 0L }
-        var read = false
-        val result = client(transport, caps).imageQuery(RelayMedia("a") { read = true; byteArrayOf() })
-        assertEquals("Server capability unavailable: image_query", result.exceptionOrNull()?.message)
-        assertEquals(false, read)
-        assertEquals("https://relay.test/capabilities", transport.requests.single().url)
-    }
-
-    @Test
-    fun capabilitiesAreParsedWithDefaultsAndCachedForAMinute() = runTest {
-        var now = 1_000L
-        val transport = FakeTransport { ok("""{"voice_query":"false","subscription_verify":true}""") }
-        val cache = RelayCapabilitiesCache(transport) { now }
-        val caps = cache.get(" https://relay.test/ ").getOrThrow()
-        assertEquals(true, caps.chat)
-        assertEquals(false, caps.voiceQuery)
-        assertEquals(true, caps.imageQuery)
-        assertEquals(true, caps.openAiChatCompletions)
-        assertEquals(true, caps.subscriptionVerify)
-        assertEquals(false, caps.transcriptionHttp)
-        now += 60_000L
-        cache.get("https://relay.test")
-        assertEquals(1, transport.requests.size)
-        now += 1L
-        cache.get("https://relay.test")
-        assertEquals(2, transport.requests.size)
-        assertEquals(5000, transport.requests[0].connectTimeoutMs)
-        assertEquals(10000, transport.requests[0].readTimeoutMs)
-        assertEquals("Relay base URL is blank", cache.get(" ").exceptionOrNull()?.message)
-        assertEquals("Relay base URL must start with http:// or https://", cache.get("ftp://x").exceptionOrNull()?.message)
-    }
-
-    @Test
     fun voiceTelemetryPrefersServerFigures() = runTest {
         val transport = FakeTransport {
             ok(
@@ -248,4 +214,116 @@ class RelayClientTest {
     }
 
     private fun quoted(text: String) = kotlinx.serialization.json.JsonPrimitive(text).toString()
+
+    @Test
+    fun streamedRepliesSpeakDeltasAndStillReturnTheWholeReply() = runTest {
+        val streaming = settings.copy(streamReplies = true)
+        val sse = HttpResponse(
+            200,
+            mapOf("content-type" to listOf("text/event-stream; charset=utf-8")),
+            ": ping\n\nevent: delta\ndata: {\"text\":\"Hello. \"}\n\nevent: delta\r\ndata: {\"text\":\"Bye.\"}\r\n\r\n" +
+                "event: done\ndata: {\"reply\":\"Hello. Bye.\",\"model\":\"google/gemini-3.5-flash-lite\"}\n\n",
+        )
+        // (reply, expected deltas): a streaming server, an older one answering JSON, and a done without reply.
+        val cases = listOf(
+            sse to listOf("Hello. ", "Bye."),
+            ok("""{"reply":"Plain JSON"}""") to emptyList(),
+            HttpResponse(200, emptyMap(), "event: delta\ndata: {\"text\":\"Only deltas\"}\n\nevent: done\ndata: {}\n") to listOf("Only deltas"),
+        )
+        for ((reply, expected) in cases) {
+            val transport = FakeTransport { reply }
+            val deltas = mutableListOf<String>()
+            val result = RelayClient(streaming, transport, sleep = {}).voiceQuery("Hi", onDelta = { deltas += it }).getOrThrow()
+            assertEquals(expected, deltas)
+            assertEquals(expected.joinToString("").ifEmpty { "Plain JSON" }, result)
+            assertEquals("text/event-stream", transport.requests.single().headers["Accept"])
+        }
+    }
+
+    @Test
+    fun streamErrorsAfterSpokenTextAreNotRetried() = runTest {
+        val streaming = settings.copy(streamReplies = true)
+        val transport = FakeTransport {
+            HttpResponse(
+                200,
+                mapOf("Content-Type" to listOf("text/event-stream")),
+                "event: delta\ndata: {\"text\":\"Part one.\"}\n\nevent: error\ndata: {\"error\":\"upstream_failed\",\"message\":\"Model failed\"}\n\n",
+            )
+        }
+        val failure = assertIs<RelayStreamException>(
+            RelayClient(streaming, transport, sleep = {}).chat(chatId = null, prompt = "Hi", messages = emptyList()).exceptionOrNull(),
+        )
+        assertEquals("Part one.", failure.partialText)
+        assertEquals("upstream_failed: Model failed", failure.message)
+        assertEquals(1, transport.requests.size)
+    }
+
+    @Test
+    fun aDoneEventsChainedTicketIsOfferedForTheNextReply() = runTest {
+        val offered = mutableListOf<RelayTicket>()
+        val streaming = object : RelaySettings by settings.copy(streamReplies = true) {
+            override fun offerReplyTicket(ticket: RelayTicket) {
+                offered += ticket
+            }
+        }
+        fun sse(done: String) = HttpResponse(200, mapOf("Content-Type" to listOf("text/event-stream")), "event: done\ndata: $done\n\n")
+        val cases = listOf(
+            """{"reply":"Hi","next_ticket":"t-2","next_ticket_expires_at_ms":1767225600000}""" to RelayTicket("t-2", 1_767_225_600_000L),
+            """{"reply":"Hi"}""" to null, // older server
+            """{"reply":"Hi","next_ticket":"t-3"}""" to null,
+            """{"reply":"Hi","next_ticket":null,"next_ticket_expires_at_ms":1767225600000}""" to null,
+        )
+        for ((done, expected) in cases) {
+            offered.clear()
+            RelayClient(streaming, FakeTransport { sse(done) }, sleep = {}).chat(chatId = null, prompt = "Hi", messages = emptyList()).getOrThrow()
+            assertEquals(listOfNotNull(expected), offered, done)
+        }
+    }
+
+    @Test
+    fun onlyAContinuedSpokenTurnSendsTheFreeCloudFollowUpTokenAndAReplyRenewsIt() = runTest {
+        val offered = mutableListOf<RelayTicket>()
+        val asked = mutableListOf<Boolean>()
+        val streaming = object : RelaySettings by settings.copy(streamReplies = true) {
+            override fun followUpHeaders(continued: Boolean): Map<String, String> {
+                asked += continued
+                return if (continued) mapOf(FreeCloudFollowup.HEADER to "f-1") else emptyMap()
+            }
+            override fun offerFollowUpToken(token: RelayTicket) {
+                offered += token
+            }
+        }
+        val transport = FakeTransport {
+            HttpResponse(
+                200,
+                mapOf("Content-Type" to listOf("text/event-stream")),
+                "event: done\ndata: {\"reply\":\"Hi\",\"free_cloud_followup\":\"f-2\",\"free_cloud_followup_expires_at_ms\":1767225600000}\n\n",
+            )
+        }
+        val relay = RelayClient(streaming, transport, sleep = {})
+        val audio = RelayMedia("q.m4a") { byteArrayOf(1, 2, 3) }
+        // The first question of a conversation (no history) is counted: no token.
+        relay.audioQuery(audio, spokenQuestion = true).getOrThrow()
+        // A follow-up carries the earlier turns: it sends the token.
+        relay.audioQuery(audio, spokenQuestion = true, history = listOf(RelayTurn(true, "q"), RelayTurn(false, "a"))).getOrThrow()
+        assertEquals(listOf(false, true), asked)
+        assertEquals(null, transport.requests[0].headers[FreeCloudFollowup.HEADER])
+        assertEquals("f-1", transport.requests[1].headers[FreeCloudFollowup.HEADER])
+        assertEquals(listOf(RelayTicket("f-2", 1_767_225_600_000L), RelayTicket("f-2", 1_767_225_600_000L)), offered)
+    }
+
+    @Test
+    fun lineBreaksInStreamedDecisionsSurviveInDeltasAndReply() = runTest {
+        // The relay's SSE as seen on production for a [search] decision (JSON-escaped line breaks).
+        val sse = "event: delta\ndata: {\"text\":\"[search] current US federal minimum wage 2024\\n[heard] What\"}\n\n" +
+            "event: delta\ndata: {\"text\":\" is the minimum wage?\"}\n\n" +
+            "event: done\ndata: {\"reply\":\"[search] current US federal minimum wage 2024\\n[heard] What is the minimum wage?\"}\n\n"
+        val deltas = StringBuilder()
+        val reply = RelayClient(settings.copy(streamReplies = true), FakeTransport {
+            HttpResponse(200, mapOf("Content-Type" to listOf("text/event-stream")), sse)
+        }, sleep = {}).voiceQuery("Hi", onDelta = { deltas.append(it) }).getOrThrow()
+        val expected = "[search] current US federal minimum wage 2024\n[heard] What is the minimum wage?"
+        assertEquals(expected, deltas.toString())
+        assertEquals(expected, reply)
+    }
 }

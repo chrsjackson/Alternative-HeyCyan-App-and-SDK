@@ -13,6 +13,8 @@ import androidx.core.content.ContextCompat
 import com.fersaiyan.cyanbridge.network.GlassesNetworkSessionCoordinator
 import com.fersaiyan.cyanbridge.network.HeyCyanP2pLink
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticEvents
+import com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticSubsystem
 import com.fersaiyan.cyanbridge.shared.network.GlassesNetworkAddressing
 import com.fersaiyan.cyanbridge.shared.network.GlassesWifiNotify
 import com.fersaiyan.cyanbridge.shared.network.HeyCyanP2pPeerMatching
@@ -61,6 +63,24 @@ enum class OtaState {
 enum class OtaReadinessStage {
     AFTER_WIFI,
     AFTER_BLE,
+
+    /** After a Bluetooth-only update: the Wi-Fi chip was not touched, so only the BLE versions are required. */
+    AFTER_BLE_ONLY,
+    ;
+
+    val afterBleDfu: Boolean get() = this == AFTER_BLE || this == AFTER_BLE_ONLY
+}
+
+/**
+ * Where an OTA that ended in [OtaState.FAILED] stopped. [CONFIRM]: the BLE transfer finished but the glasses did not
+ * reconnect and report their versions in time, so the update may well be installed (2026-12-06 field case).
+ */
+enum class OtaFailureStage {
+    /** Refused before anything was sent: not enough glasses battery (FirmwareBatteryRule). */
+    BATTERY,
+    DOWNLOAD,
+    TRANSFER,
+    CONFIRM,
 }
 
 internal fun isWifiOtaModeReady(
@@ -133,16 +153,26 @@ class OtaManager(
     @Volatile
     private var awaitingFreshBleReadiness = false
 
+    /** Where the last OTA that ended in [OtaState.FAILED] stopped; null after a success or before any failure. */
+    @Volatile
+    var failureStage: OtaFailureStage? = null
+        private set
+
     /** Includes the cleanup/recovery window after the coroutine's transport work ends. */
     val isActive: Boolean get() = otaJob?.isActive == true || !sessionFinishNotified
 
     val isAwaitingFreshBleReadiness: Boolean get() = awaitingFreshBleReadiness
 
-    /** Start the official combined order: Wi-Fi SWU, then BLE/JieLi BIN. */
+    /**
+     * Start the official combined order: Wi-Fi SWU, then BLE/JieLi BIN. With no [wifiFirmwareFile] (a custom build that
+     * changes nothing on the Wi-Fi chip) only the BLE stage runs and the glasses keep their installed Wi-Fi firmware.
+     */
     fun startCombinedOta(
-        wifiFirmwareFile: File,
+        wifiFirmwareFile: File?,
         bleFirmwareFile: File,
         awaitFreshBleReadiness: suspend (OtaReadinessStage) -> Boolean,
+        /** Why the glasses battery does not allow an update (FirmwareBatteryRule); null when it does. */
+        batteryRefusal: suspend () -> String? = { null },
         onSessionFinished: () -> Unit,
     ) {
         if (isActive) {
@@ -150,12 +180,13 @@ class OtaManager(
             return
         }
         sessionFinishNotified = false
+        failureStage = null
         cleanupInProgress = false
         cleanupCompletion = null
         retainSessionAfterCleanup = false
         resetUiAfterCleanup = false
         this.onSessionFinished = onSessionFinished
-        val invalidPairMessage = validateFirmwarePair(wifiFirmwareFile, bleFirmwareFile)
+        val invalidPairMessage = if (wifiFirmwareFile == null) validateBleOnly(bleFirmwareFile) else validateFirmwarePair(wifiFirmwareFile, bleFirmwareFile)
         if (invalidPairMessage != null) {
             Log.e(TAG, invalidPairMessage)
             updateState(OtaState.FAILED, error = invalidPairMessage)
@@ -165,37 +196,46 @@ class OtaManager(
         acquireOtaWakeLock()
         otaJob = scope.launch {
             try {
-                val wifiSucceeded = runWifiOta(wifiFirmwareFile)
-                if (!wifiSucceeded) return@launch
-
-                // Do not let a BLE reconnect or another command race the P2P teardown.
-                updateState(
-                    OtaState.TEARING_DOWN_P2P,
-                    "Stage 1/2 complete. Tearing down Wi-Fi Direct before BLE DFU...",
-                    progress = 50,
-                )
-                awaitingFreshBleReadiness = true
-                cleanupWifiTransportForNextStage()
-                ensureActive()
-
-                updateState(
-                    OtaState.WAITING_FOR_FRESH_BLE,
-                    "Stage 1/2 complete. Waiting for a fresh BLE/device-info read...",
-                    progress = 50,
-                )
-                if (!awaitFreshBleReadiness(OtaReadinessStage.AFTER_WIFI)) {
-                    updateState(
-                        OtaState.FAILED,
-                        error = "Could not establish a fresh BLE/device-info session after Wi-Fi OTA",
-                    )
+                // Before anything is sent: HeyCyan firmware does not refuse a low-battery update itself.
+                batteryRefusal()?.let { reason ->
+                    failureStage = OtaFailureStage.BATTERY
+                    updateState(OtaState.FAILED, error = reason)
                     return@launch
                 }
-                awaitingFreshBleReadiness = false
+                if (wifiFirmwareFile != null) {
+                    val wifiSucceeded = runWifiOta(wifiFirmwareFile)
+                    if (!wifiSucceeded) return@launch
+
+                    // Do not let a BLE reconnect or another command race the P2P teardown.
+                    updateState(
+                        OtaState.TEARING_DOWN_P2P,
+                        "Stage 1/2 complete. Tearing down Wi-Fi Direct before BLE DFU...",
+                        progress = 50,
+                    )
+                    awaitingFreshBleReadiness = true
+                    cleanupWifiTransportForNextStage()
+                    ensureActive()
+
+                    updateState(
+                        OtaState.WAITING_FOR_FRESH_BLE,
+                        "Stage 1/2 complete. Waiting for a fresh BLE/device-info read...",
+                        progress = 50,
+                    )
+                    if (!awaitFreshBleReadiness(OtaReadinessStage.AFTER_WIFI)) {
+                        updateState(
+                            OtaState.FAILED,
+                            error = "Could not establish a fresh BLE/device-info session after Wi-Fi OTA",
+                        )
+                        return@launch
+                    }
+                    awaitingFreshBleReadiness = false
+                }
 
                 updateState(
                     OtaState.PREPARING_BLE_DFU,
-                    "Stage 2/2: preparing the BLE/JieLi firmware transfer...",
-                    progress = 50,
+                    if (wifiFirmwareFile != null) "Stage 2/2: preparing the BLE/JieLi firmware transfer..."
+                    else "Bluetooth-only update: preparing the BLE/JieLi firmware transfer (Wi-Fi firmware unchanged)...",
+                    progress = if (wifiFirmwareFile != null) 50 else 0,
                 )
                 val bleSucceeded = runBleDfu(bleFirmwareFile)
                 if (!bleSucceeded) return@launch
@@ -205,10 +245,13 @@ class OtaManager(
                 awaitingFreshBleReadiness = true
                 updateState(
                     OtaState.VERIFYING_FIRMWARE,
-                    "Stage 2/2 complete. Reconnecting and verifying both firmware components...",
+                    if (wifiFirmwareFile != null) "Stage 2/2 complete. Reconnecting and verifying both firmware components..."
+                    else "Bluetooth transfer complete. Waiting for the glasses to restart and report the new version...",
                     progress = 100,
                 )
-                if (!awaitFreshBleReadiness(OtaReadinessStage.AFTER_BLE)) {
+                val afterBle = if (wifiFirmwareFile != null) OtaReadinessStage.AFTER_BLE else OtaReadinessStage.AFTER_BLE_ONLY
+                if (!awaitFreshBleReadiness(afterBle)) {
+                    failureStage = OtaFailureStage.CONFIRM
                     updateState(
                         OtaState.FAILED,
                         error = "BLE DFU completed, but fresh post-update device info was unavailable",
@@ -216,12 +259,19 @@ class OtaManager(
                     return@launch
                 }
                 awaitingFreshBleReadiness = false
-                updateState(OtaState.COMPLETE, "Combined OTA complete. Both firmware components are ready.")
+                updateState(
+                    OtaState.COMPLETE,
+                    if (wifiFirmwareFile != null) "Combined OTA complete. Both firmware components are ready."
+                    else "Bluetooth update complete. The Wi-Fi firmware was not changed.",
+                )
             } catch (error: CancellationException) {
                 Log.i(TAG, "========== COMBINED OTA FLOW CANCELLED ==========")
                 throw error
             } catch (error: Exception) {
                 Log.e(TAG, "========== COMBINED OTA FLOW EXCEPTION ==========", error)
+                if (failureStage == null) {
+                    failureStage = if (awaitingFreshBleReadiness) OtaFailureStage.CONFIRM else OtaFailureStage.TRANSFER
+                }
                 updateState(OtaState.FAILED, error = "OTA failed: ${error.message ?: error.javaClass.simpleName}")
             } finally {
                 awaitingFreshBleReadiness = false
@@ -248,6 +298,7 @@ class OtaManager(
         }
         val wasActive = isActive
         if (wasActive && _uiState.value.state != OtaState.CANCELLING) {
+            failureStage = OtaFailureStage.TRANSFER
             updateState(OtaState.FAILED, error = "Bluetooth disconnected during OTA")
         }
         Log.i(TAG, "Bluetooth disconnected; abandoning OTA resources")
@@ -571,6 +622,7 @@ class OtaManager(
             updateState(OtaState.CHECKING_CONNECTION, "Checking BLE connection...")
             if (!BleOperateManager.getInstance().isConnected) {
                 Log.e(TAG, "[Step 1/2] FAIL: BLE not connected")
+                failureStage = OtaFailureStage.TRANSFER
                 updateState(OtaState.FAILED, error = "Bluetooth not connected to glasses")
                 return false
             }
@@ -601,6 +653,9 @@ class OtaManager(
                         )
                     },
                     onComplete = {
+                        // The glasses reboot into the new image right away; that disconnect is expected from here
+                        // on, not "Bluetooth disconnected during OTA" (it could beat the resume below).
+                        awaitingFreshBleReadiness = true
                         if (cont.isActive) cont.resume(true to null) {}
                     },
                     onError = { msg ->
@@ -618,6 +673,7 @@ class OtaManager(
             } else {
                 Log.e(TAG, "[Step 2/2] FAIL: BLE DFU failed (${elapsed}ms)")
                 Log.e(TAG, "========== BLE DFU FLOW FAILED ==========")
+                failureStage = OtaFailureStage.TRANSFER
                 updateState(OtaState.FAILED, error = result.second ?: "BLE DFU transfer failed")
                 return false
             }
@@ -626,6 +682,7 @@ class OtaManager(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "========== BLE DFU FLOW EXCEPTION ==========", e)
+            failureStage = OtaFailureStage.TRANSFER
             updateState(OtaState.FAILED, error = "BLE DFU failed: ${e.message}")
             return false
         }
@@ -934,6 +991,14 @@ class OtaManager(
         return null
     }
 
+    private fun validateBleOnly(bleFile: File): String? {
+        if (!bleFile.isFile || !bleFile.canRead() || bleFile.length() <= 0L) {
+            return "BLE OTA requires a readable, non-empty .bin file"
+        }
+        if (!bleFile.name.endsWith(".bin", ignoreCase = true)) return "A Bluetooth-only update requires one .bin BLE image"
+        return null
+    }
+
     private fun validateFirmwarePair(wifiFile: File, bleFile: File): String? {
         if (!wifiFile.isFile || !wifiFile.canRead() || wifiFile.length() <= 0L) {
             return "Wi-Fi OTA requires a readable, non-empty .swu file"
@@ -953,6 +1018,18 @@ class OtaManager(
         error: String? = null,
         progress: Int? = null,
     ) {
+        val previous = _uiState.value.state
+        if (state != previous || error != null) {
+            // Support reports: each step once (transfer percentages are not repeated), failures with their reason.
+            val fields = buildMap {
+                put("state", state.name)
+                put("from", previous.name)
+                failureStage?.takeIf { state == OtaState.FAILED }?.let { put("stage", it.name) }
+                error?.let { put("error", it.take(160)) }
+            }
+            if (state == OtaState.FAILED) DiagnosticEvents.warn(DiagnosticSubsystem.BLE, "ota", fields)
+            else DiagnosticEvents.info(DiagnosticSubsystem.BLE, "ota", fields)
+        }
         _uiState.value = OtaUiState(
             state = state,
             detail = detail,

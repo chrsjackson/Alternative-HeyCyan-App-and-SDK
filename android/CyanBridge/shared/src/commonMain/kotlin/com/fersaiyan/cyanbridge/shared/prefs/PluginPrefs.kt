@@ -1,6 +1,7 @@
 package com.fersaiyan.cyanbridge.shared.prefs
 
-private const val DEFAULT_PLUGIN_CLOUD_MODEL = "deepseek/deepseek-v4-flash"
+/** The cheap models router: the same default as the Pro Non-live model. */
+private const val DEFAULT_PLUGIN_CLOUD_MODEL = "auto"
 private const val WALKING_AID_CLOUD_MODEL = "cyanbridge/walking-aid-vision"
 
 /** Community plugin switches and each native plugin's settings and history. */
@@ -12,6 +13,8 @@ object PluginPrefs {
         val glassesTabShortcutPlugin = optionalString("glasses_tab_shortcut_plugin")
         /** `*` is the native plugin id. */
         val nativePluginEnabled = booleanFamily("native_plugin_enabled_*", false)
+        /** `*` is the native plugin id: true keeps a running plugin on until the user stops it (no auto-stop). */
+        val keepRunning = booleanFamily("keep_running_*", false)
         /** Experimental Mentra miniapp hosting on the Plugins page (off until the user turns it on). */
         val mentraMiniappsEnabled = boolean("mentra_miniapps_enabled", false)
     }
@@ -32,7 +35,8 @@ object PluginPrefs {
         val captureIntervalSeconds = int("capture_interval_seconds", 5).clamped(2, 60)
         val imageDescriptionSource = string("image_description_source", "local")
         val imageDescriptionCloudModelId = string("image_description_cloud_model_id", WALKING_AID_CLOUD_MODEL)
-        val depthEnabled = boolean("depth_enabled", true)
+        /** Off by default (owner, 2026-12-03): the step/curb warning it feeds is not reliable yet. */
+        val depthEnabled = boolean("depth_enabled", false)
         val depthSource = string("depth_source", "cloud")
         val depthCloudModelId = string("depth_cloud_model_id", WALKING_AID_CLOUD_MODEL)
         val stateModelSource = string("state_model_source", "local")
@@ -51,6 +55,21 @@ object PluginPrefs {
         val focusTranslationEnglish = optionalString("focus_translation_english")
         val thumbnailQualityLevel = int("thumbnail_quality_level", 3).clamped(0, 5)
         val photoSettleDelayMs = int("photo_settle_delay_ms", 250).clamped(0, 500)
+        /** Shorter pauses between Explore announcements and two groups per sentence (both modes). */
+        val fastNarration = boolean("fast_narration", false)
+        /** Say directions as clock hours ("at 2 o'clock") instead of left / ahead / right. */
+        val clockDirections = boolean("clock_directions", false)
+        /** Walking mode: urgent warnings (approaching, step or curb) also vibrate the phone. */
+        val phoneVibration = boolean("phone_vibration", true)
+        /** Set while the depth model compiles for the GPU; still set at the next start = the process died there. */
+        val depthGpuOpening = boolean("depth_gpu_opening", false)
+        /** The depth model's GPU compile did not finish once: depth stays on the NPU / CPU from then on. */
+        val depthGpuBroken = boolean("depth_gpu_broken", false)
+        /**
+         * Model ids whose "download the new model?" popup was declined (comma-separated): each offer is shown once,
+         * never again for that model version; the settings card keeps its download button.
+         */
+        val declinedModelOffers = string("declined_model_offers", "")
 
         private fun normalizedRate(rate: Float) = if (rate.isFinite()) rate.coerceIn(0.5f, 2f) else 1f
     }
@@ -66,6 +85,9 @@ object PluginPrefs {
         val cloudModelId = string("cloud_model_id", DEFAULT_PLUGIN_CLOUD_MODEL)
         val maxHistory = int("max_history", 200).clamped(50, 1000)
         val customPrompt = string("custom_prompt", "").prompt(1_000)
+        /** Remind Me: where timed reminders go, "app" (its own list and alarm) or "calendar" ([calendarId]). */
+        val reminderTarget = string("reminder_target", "app")
+        val calendarId = optionalLong("calendar_id")
     }
 
     object HandsFreeTranslator : PrefsFile("hands_free_translator_prefs") {
@@ -79,6 +101,8 @@ object PluginPrefs {
         val maxHistory = int("max_history", 100).clamped(50, 500)
         val cloudModelId = string("cloud_model_id", DEFAULT_PLUGIN_CLOUD_MODEL)
         val customPrompt = string("custom_prompt", "").prompt(1_000)
+        /** Two-way conversation: the wearer's phrases are translated for the other person on the phone speaker. */
+        val twoWay = boolean("two_way", false)
     }
 
     object LiveCaptionRelay : PrefsFile("live_caption_relay_prefs") {
@@ -106,6 +130,10 @@ object PluginPrefs {
         val customPrompt = string("custom_prompt", "").prompt(1_500)
         val lastSummarizedSessionId = long("last_summarized_session_id", 0L)
         val lastSavedNoteId = long("last_saved_note_id", 0L)
+        /** Transcribe and summarize every meeting recording when it stops (else only when asked). */
+        val autoProcess = boolean("auto_process", true)
+        /** Label who is speaking in the saved transcript (local speaker model). */
+        val labelSpeakers = boolean("label_speakers", true)
     }
 
     object ErrandBrainStore : PrefsFile("errand_brain_store") {

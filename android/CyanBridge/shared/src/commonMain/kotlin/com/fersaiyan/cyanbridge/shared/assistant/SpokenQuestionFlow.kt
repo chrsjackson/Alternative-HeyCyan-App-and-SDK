@@ -7,6 +7,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
@@ -25,9 +27,35 @@ data class CapturedQuestion(
 /** The microphone of a spoken question (Android: QuestionMicrophone over the glasses' Bluetooth route). */
 interface SpokenQuestionMicrophone {
     /** Records a question for a model that hears audio (no transcript); speech must start within [onsetTimeoutMs]. */
-    suspend fun recordQuestion(onsetTimeoutMs: Long): CapturedQuestion
+    suspend fun recordQuestion(onsetTimeoutMs: Long, followUp: Boolean = false): CapturedQuestion
+
+    /**
+     * [recordQuestion] that also reports tentative ends of the question to [earlyStart] while it records (early start,
+     * Android's LatencyExperiments test flag). Microphones without tentative ends record as usual.
+     */
+    suspend fun recordQuestion(onsetTimeoutMs: Long, followUp: Boolean = false, earlyStart: EarlyStartListener?): CapturedQuestion =
+        recordQuestion(onsetTimeoutMs, followUp)
 
     fun deleteRecording(audioPath: String)
+
+    /**
+     * Returns once the last recording's microphone route is released (Android: the closing beep played and the headset
+     * (SCO) route left, which runs in the background after [recordQuestion] returned). A glasses photo is never
+     * transferred while that route is up.
+     */
+    suspend fun awaitRouteReleased() = Unit
+}
+
+/**
+ * Early start: tentative ends of a question while it is still recorded. Called from the recording; implementations
+ * return at once.
+ */
+interface EarlyStartListener {
+    /** The question may have ended: [audioPath] is the recording so far (a file the listener owns and deletes). */
+    fun onTentativeEnd(audioPath: String)
+
+    /** Speech came back: the last tentative end was not the end. */
+    fun onSpeechResumed()
 }
 
 /** Thrown by [SpokenQuestionBrain] when the open conversation cannot be continued; a new one starts. */
@@ -61,14 +89,29 @@ interface SpokenQuestionBrain {
     /** Stops the decision generation once its route is known and no conversation needs the rest. */
     fun stopGeneration()
 
-    /** A self-contained answer: the recording again, with [images] or [extraInstruction] (web results). */
-    suspend fun answerRecording(audioPath: String, images: List<String>, extraInstruction: String?): String
+    /**
+     * A self-contained answer: the recording again, with [images] or [extraInstruction] (web results). [onToken] gets
+     * the reply as it streams (the platform's streamed text only, never an error message).
+     */
+    suspend fun answerRecording(
+        audioPath: String,
+        images: List<String>,
+        extraInstruction: String?,
+        onToken: (String) -> Unit = {},
+    ): String
 
-    /** An answer in the open conversation, which already holds the recording. */
-    suspend fun answerInSession(text: String, images: List<String>, note: String?): String
+    /** An answer in the open conversation, which already holds the recording; [onToken] as in [answerRecording]. */
+    suspend fun answerInSession(text: String, images: List<String>, note: String?, onToken: (String) -> Unit = {}): String
 
     /** Tokens in the open conversation after the last turn (test events), when known. */
     fun sessionTokens(): Int?
+
+    /**
+     * The model runs on the phone, so its decision turn may start before the voice check has a verdict (early start):
+     * the recording does not leave the phone, and nothing is spoken before the verdict. False for anything that sends
+     * the recording away (the Pro relay, a remote server).
+     */
+    val prefillBeforeVerdict: Boolean get() = false
 }
 
 /** What a web search found, as far as the answer and the test events need it. */
@@ -93,6 +136,13 @@ interface SpokenQuestionActions {
     /** Asks the glasses for a photo and returns its file once delivered, or null when none comes. */
     suspend fun takePhoto(): String?
 
+    /**
+     * A photo is likely to reach the model soon: [reason] "question_start" (every question), "camera_route" (the
+     * decision just wrote `[camera]`, before the photo is asked for), "photo_question" (a question with its photo).
+     * Android loads the GPU vision encoder of a hybrid CPU engine here (LocalVision); others ignore it.
+     */
+    fun photoLikely(reason: String) = Unit
+
     fun deletePhoto(path: String)
 
     /** Name of the engine [searchWeb] uses (test events). */
@@ -114,6 +164,13 @@ interface SpokenQuestionActions {
      * transferring); the conversation does not wait for it.
      */
     fun startLive(prompt: String, photo: LivePhoto? = null)
+
+    /**
+     * Runs a native plugin's voice command ([SpokenRoute.isPlugin]; [command] is null for an `[remind]` without a task)
+     * and returns the short sentence to say, or null to stay silent. The tag is only offered while the plugin is on;
+     * when the model writes it anyway, the sentence says how to turn the plugin on. iOS has no plugins yet.
+     */
+    suspend fun runPluginCommand(route: SpokenRoute, command: PluginCommand?): String? = null
 }
 
 /**
@@ -150,8 +207,11 @@ interface SpokenQuestionSpeech {
     /** Speaks an answer and returns once it was spoken. */
     suspend fun speakAnswer(text: String)
 
-    /** A stream for an answer that starts speaking while it is written; null to speak answers once complete. */
-    fun answerStream(): SpokenAnswerStream? = null
+    /**
+     * A stream for an answer that starts speaking while it is written; null to speak answers once complete.
+     * [afterCue]: a cue was just queued ([queueCue]); the answer's first words wait for it instead of cutting it off.
+     */
+    fun answerStream(afterCue: Boolean = false): SpokenAnswerStream? = null
 
     /** The user's language is English (the engines' summaries are mostly English). */
     fun englishSpeaker(): Boolean
@@ -182,13 +242,31 @@ data class SpokenQuestionSettings(
     /** Speech must start this soon after the cue. */
     val questionOnsetMs: Long = 5_000L,
     /** How long the glasses listen for a follow-up after a spoken answer (speech must start within it). */
-    val followUpWindowMs: Long = 5_000L,
+    val followUpWindowMs: Long = 4_000L,
     /** Without a photo by then the question is answered without it. */
     val photoTimeoutMs: Long = 45_000L,
     /** A live conversation opened from a photo question waits this long for its photo (it starts meanwhile). */
     val livePhotoWaitMs: Long = 7_000L,
     /** Upper bound for speaking one answer. */
     val answerSpeechTimeoutMs: Long = 180_000L,
+    /**
+     * Early start (test flag): a model on the phone starts the decision turn at a tentative end of the question and the
+     * flow takes that turn over once the question really ended and the voice check passed ([EarlyStartListener]).
+     */
+    val earlyStart: Boolean = false,
+    /**
+     * Photo at the end of speech (test flag, off; owner decision pending): once a spoken question is recorded and its
+     * microphone route released, the glasses photo is asked for at once, next to the route decision. A `[camera]`
+     * reply then uses it instead of asking only after the tag; any other route deletes it when it arrives. Costs one
+     * glasses photo (capture and transfer) per question that is not answered with the camera.
+     */
+    val photoAtSpeechEnd: Boolean = false,
+    /**
+     * Listen for a follow-up right after an answer ([SpokenFollowUpPolicy]). iOS turns it off: the glasses would
+     * have to switch back from the answer's A2DP route to the HFP microphone. A new question soon after still
+     * continues the conversation ([SpokenConversation.CONTINUE_WITHIN_MS]).
+     */
+    val listenForFollowUps: Boolean = true,
 )
 
 /** After an answer, a follow-up is heard only where the conversation is kept, and only after these routes. */
@@ -203,7 +281,7 @@ object SpokenFollowUpPolicy {
  * A spoken question with the decision model. The recording is heard once; the reply starts with a
  * route tag ([SpokenDecisionParser]) and the flow acts as soon as it is written: answer → spoken;
  * camera → photo, then answered; search → web lookup; phone → the phone agent; live → a live
- * conversation; ignore → silence. Where the model keeps the conversation open ([SpokenConversation]),
+ * conversation; ignore → silence; a plugin's tag → that plugin ([SpokenQuestionActions.runPluginCommand]). Where the model keeps the conversation open ([SpokenConversation]),
  * the photo and the web results are added as turns, so the recording is not encoded again, and a
  * follow-up heard right after the answer (or a new question within a few minutes) continues it.
  */
@@ -222,16 +300,27 @@ class SpokenQuestionFlow(
 ) {
     /** Records the question and runs its turns; failures are spoken, never thrown (except cancellation). */
     suspend fun run() {
+        actions.photoLikely("question_start")
         var audioPath: String? = null
+        val early = if (settings.earlyStart && brain.prefillBeforeVerdict) EarlyStart() else null
         try {
-            val captured = microphone.recordQuestion(settings.questionOnsetMs)
+            val captured = if (early != null) {
+                microphone.recordQuestion(settings.questionOnsetMs, earlyStart = early)
+            } else {
+                microphone.recordQuestion(settings.questionOnsetMs)
+            }
+            // The question is over: no further tentative ends; a turn started at the last one may still run.
+            early?.recordingEnded()
             audioPath = captured.audioPath
             when {
                 captured.error != null -> {
+                    // Another voice (or a failed recording): the early turn is dropped unheard.
+                    early?.discard("error")
                     speech.say(captured.error)
                     return
                 }
                 !captured.heardSpeech || audioPath == null -> {
+                    early?.discard("not_heard")
                     speech.say(NOT_HEARD)
                     return
                 }
@@ -239,8 +328,12 @@ class SpokenQuestionFlow(
             val sessions = brain.keepsConversation
             val continueSession = sessions && SpokenConversation.canContinue(clock())
             if (!continueSession) SpokenConversation.reset()
+            // An early turn started a new conversation; one that continues the open conversation is started now.
+            if (continueSession) early?.discard("continues_session")
+            earlyTurn = early?.take()
             converse(audioPath!!, photoQuestion = null, continueSession) { audioPath = it }
         } catch (cancelled: CancellationException) {
+            early?.discard("cancelled")
             throw cancelled
         } catch (error: Exception) {
             PlatformLogger.e(TAG, "Spoken decision question failed", error)
@@ -248,7 +341,103 @@ class SpokenQuestionFlow(
             events.emit("reply", "provider=${brain.name} images=0 audio=true text=$MODEL_ERROR_PREFIX: ${error.message}")
             speech.sayQuestionFailed()
         } finally {
+            early?.discard("finished")
+            earlyTurn?.let { it.cancel(); earlyTurn = null }
             audioPath?.let(microphone::deleteRecording)
+        }
+    }
+
+    private sealed interface EarlyEvent {
+        class Tentative(val path: String) : EarlyEvent
+        data object Resumed : EarlyEvent
+    }
+
+    /** The decision turn an early start began for the question being answered; runTurn takes it over (turn 1 only). */
+    private var earlyTurn: EarlyTurn? = null
+    private var adoptedEarlyTurn: EarlyTurn? = null
+
+    /** A decision turn started on the recording up to a tentative end; its tokens wait in [tokens] until it is adopted. */
+    private inner class EarlyTurn(val audioPath: String, val session: SpokenSessionTurn?) {
+        val startedAt = clock()
+        val tokens = Channel<String>(Channel.UNLIMITED)
+        val job: Deferred<String> = generationScope.async(generationContext) {
+            try {
+                brain.decide(audioPath, emptyList(), session, routeOnly = false) { tokens.trySend(it) }
+            } finally {
+                tokens.close()
+            }
+        }
+
+        /** Stops the turn (a cancelled turn's conversation is closed by the engine) and deletes its recording. */
+        fun cancel() {
+            job.cancel()
+            tokens.cancel()
+            job.invokeOnCompletion { microphone.deleteRecording(audioPath) }
+        }
+    }
+
+    /**
+     * Early start for one recording: each tentative end starts a decision turn on the recording so far, each resumption
+     * cancels it. Events are handled one at a time, in order, off the recording thread.
+     */
+    private inner class EarlyStart : EarlyStartListener {
+        private val events = Channel<EarlyEvent>(Channel.UNLIMITED)
+        private var current: EarlyTurn? = null
+        private var started = 0
+        private var cancelled = 0
+        private val worker = generationScope.launch(generationContext) {
+            for (event in events) when (event) {
+                is EarlyEvent.Tentative -> {
+                    current?.cancel()
+                    current = null
+                    // This question will continue the open conversation: an early turn would start a new one and
+                    // close it, so it waits for the end like any follow-up.
+                    if (brain.keepsConversation && SpokenConversation.canContinue(clock())) {
+                        microphone.deleteRecording(event.path)
+                        continue
+                    }
+                    val session = if (brain.keepsConversation) SpokenSessionTurn(SpokenConversation.SESSION_KEY, false, note = null) else null
+                    current = EarlyTurn(event.path, session)
+                    started++
+                    PlatformLogger.i(TAG, "EARLY_START turn started n=$started")
+                    this@SpokenQuestionFlow.events.emit("early_start", "started n=$started")
+                }
+                EarlyEvent.Resumed -> current?.let {
+                    it.cancel()
+                    current = null
+                    cancelled++
+                    PlatformLogger.i(TAG, "EARLY_START turn cancelled (speech resumed) after ${clock() - it.startedAt} ms")
+                    this@SpokenQuestionFlow.events.emit("early_start", "cancelled ms=${clock() - it.startedAt}")
+                }
+            }
+        }
+
+        override fun onTentativeEnd(audioPath: String) {
+            if (events.trySend(EarlyEvent.Tentative(audioPath)).isFailure) microphone.deleteRecording(audioPath)
+        }
+
+        override fun onSpeechResumed() {
+            events.trySend(EarlyEvent.Resumed)
+        }
+
+        /** No more events: waits until those sent are handled. */
+        suspend fun recordingEnded() {
+            events.close()
+            worker.join()
+        }
+
+        /** The running early turn, if any, for runTurn to take over. */
+        fun take(): EarlyTurn? = current.also { current = null }
+
+        fun discard(reason: String) {
+            events.close()
+            worker.cancel()
+            current?.let {
+                it.cancel()
+                PlatformLogger.i(TAG, "EARLY_START turn discarded reason=$reason")
+                this@SpokenQuestionFlow.events.emit("early_start", "discarded reason=$reason")
+            }
+            current = null
         }
     }
 
@@ -266,6 +455,7 @@ class SpokenQuestionFlow(
      *   (host probe, 2026-11-23).
      */
     suspend fun runWithPhoto(audioPath: String, photo: Deferred<String?>) {
+        actions.photoLikely("photo_question")
         var recording: String? = audioPath
         try {
             SpokenConversation.reset()
@@ -293,20 +483,37 @@ class SpokenQuestionFlow(
         var continued = continueSession
         var turn = 1
         while (true) {
-            val route = runTurn(audio, continued.takeIf { sessions }, turn, question)
+            // A photo question has its photo; a spoken turn may ask for one at the end of speech (test flag).
+            val prefetched = if (question == null && settings.photoAtSpeechEnd) prefetchPhoto() else null
+            val route = runTurn(audio, continued.takeIf { sessions }, turn, question, prefetched)
+            // The early turn's own recording (taken over by this turn, or never used).
+            (adoptedEarlyTurn ?: earlyTurn)?.let { microphone.deleteRecording(it.audioPath) }
+            adoptedEarlyTurn = null
+            earlyTurn?.cancel()
+            earlyTurn = null
             microphone.deleteRecording(audio)
             recording(null)
             // Follow-ups decide without it: the photo is in the conversation, and [camera] takes a new one.
             question = null
             if (route == SpokenRoute.IGNORE) SpokenConversation.reset() else SpokenConversation.turnEnded(clock())
-            if (!SpokenFollowUpPolicy.listensForFollowUp(sessions, route)) break
-            val followUp = microphone.recordQuestion(settings.followUpWindowMs)
+            if (!settings.listenForFollowUps || !SpokenFollowUpPolicy.listensForFollowUp(sessions, route)) break
+            val followUp = microphone.recordQuestion(settings.followUpWindowMs, followUp = true)
             recording(followUp.audioPath)
             audio = followUp.audioPath ?: break
             if (followUp.error != null || !followUp.heardSpeech) break
             continued = true
             turn++
         }
+    }
+
+    /**
+     * The glasses photo asked for at the end of speech ([SpokenQuestionSettings.photoAtSpeechEnd]): once the recording's
+     * microphone route is released (never during SCO), next to the route decision.
+     */
+    private fun prefetchPhoto(): Deferred<String?> = generationScope.async(generationContext) {
+        microphone.awaitRouteReleased()
+        events.emit("photo_prefetch", "requested")
+        actions.takePhoto()
     }
 
     /** The photo of a photo question; [attached] when it was in before the decision. */
@@ -320,8 +527,16 @@ class SpokenQuestionFlow(
      * model keeps no conversation, else whether to continue the open one. [photoQuestion] is the photo of a photo
      * question (first turn only).
      */
-    private suspend fun runTurn(audioPath: String, continueSession: Boolean?, turn: Int, photoQuestion: PhotoQuestion? = null): SpokenRoute {
+    private suspend fun runTurn(
+        audioPath: String,
+        continueSession: Boolean?,
+        turn: Int,
+        photoQuestion: PhotoQuestion? = null,
+        /** The photo asked for at the end of speech (test flag); used by a `[camera]` reply, else deleted on arrival. */
+        prefetched: Deferred<String?>? = null,
+    ): SpokenRoute {
         var photoPath: String? = null
+        var prefetchUsed = false
         val questionPhoto = photoQuestion?.attached
         val withPhoto = questionPhoto != null
         // Recording first: the button's photo is still on the way.
@@ -330,6 +545,8 @@ class SpokenQuestionFlow(
         var answeredWithPhoto = withPhoto
         var stream: SpokenAnswerStream? = null
         var streamedChars = 0
+        // Answers of a later call in this turn (after the camera, the coming photo, a web search) that started speaking.
+        val laterStreams = mutableListOf<SpokenAnswerStream>()
         // The app language when replies are checked ([ReplyLanguage]); a streamed answer starts speaking only once
         // its first words show it is in that language.
         val replyLanguage = speech.replyLanguageTag()?.takeIf(ReplyLanguage::supports)
@@ -342,46 +559,69 @@ class SpokenQuestionFlow(
             // be continued) while the photo or web search runs, and is awaited before the next turn.
             fun startDecision(cont: Boolean?): Pair<Deferred<String>, CompletableDeferred<SpokenDecision>> {
                 val streamed = StringBuilder()
+                var cameraSignalled = false
                 val early = CompletableDeferred<SpokenDecision>()
+                // Early start: the turn begun at the question's tentative end is this decision (same recording up to the
+                // end of speech, same new conversation); its tokens so far are replayed, then it streams on.
+                val adopted = earlyTurn?.takeIf {
+                    turn == 1 && photoQuestion == null && cont != true && (it.session != null) == (cont != null)
+                }
+                if (adopted != null) {
+                    earlyTurn = null
+                    adoptedEarlyTurn = adopted
+                }
                 val job = generationScope.async(generationContext) {
-                    brain.decide(
-                        audioPath = audioPath,
-                        images = listOfNotNull(questionPhoto),
-                        routeOnly = comingPhoto != null,
-                        session = cont?.let {
-                            SpokenSessionTurn(SpokenConversation.SESSION_KEY, it, note = if (it) SpokenConversation.takeNote() else null)
-                        },
-                        onToken = { delta ->
-                            streamed.append(delta)
-                            val text = streamed.toString()
-                            if (!early.isCompleted && SpokenDecisionParser.isComplete(text, withPhoto)) {
-                                early.complete(SpokenDecisionParser.parse(text, withPhoto))
-                                if (cont == null) brain.stopGeneration()
-                            }
-                            // An answer starts speaking as it is written (where the platform streams speech); one
-                            // that waits for the coming photo is answered in the next turn instead.
-                            val route = SpokenDecisionParser.routeOf(text)
-                            if (!wrongLanguage && comingPhoto == null &&
-                                (route == SpokenRoute.ANSWER || (withPhoto && route == SpokenRoute.CAMERA))
-                            ) {
-                                val speakable = SpokenDecisionParser.speakablePrefix(text)
-                                // Before the first words are spoken, hold them until their language can be judged; a
-                                // reply in another language is not streamed (it is asked for again after the decision).
-                                val held = stream == null && replyLanguage != null &&
-                                    ReplyLanguage.wordCount(speakable) < ReplyLanguage.MIN_WORDS
-                                if (stream == null && replyLanguage != null && !held &&
-                                    ReplyLanguage.isOffTarget(speakable, replyLanguage)
-                                ) {
-                                    wrongLanguage = true
-                                }
-                                if (!held && !wrongLanguage && speakable.length > streamedChars) {
-                                    if (stream == null) stream = speech.answerStream()
-                                    stream?.append(speakable.substring(streamedChars))
-                                    streamedChars = speakable.length
-                                }
-                            }
-                        },
-                    )
+                    val onToken = { delta: String ->
+                        streamed.append(delta)
+                        val text = streamed.toString()
+                        if (!early.isCompleted && SpokenDecisionParser.isComplete(text, withPhoto)) {
+                            early.complete(SpokenDecisionParser.parse(text, withPhoto))
+                            if (cont == null) brain.stopGeneration()
+                    }
+                    // An answer starts speaking as it is written (where the platform streams speech); one
+                    // that waits for the coming photo is answered in the next turn instead.
+                    val route = SpokenDecisionParser.routeOf(text)
+                    if (route == SpokenRoute.CAMERA && !cameraSignalled) {
+                        cameraSignalled = true
+                        events.emit("camera_route", "")
+                        actions.photoLikely("camera_route")
+                    }
+                    if (!wrongLanguage && comingPhoto == null &&
+                        (route == SpokenRoute.ANSWER || (withPhoto && route == SpokenRoute.CAMERA))
+                    ) {
+                        val speakable = SpokenDecisionParser.speakablePrefix(text)
+                        // Before the first words are spoken, hold them until their language can be judged; a
+                        // reply in another language is not streamed (it is asked for again after the decision).
+                        val held = stream == null && replyLanguage != null &&
+                            ReplyLanguage.wordCount(speakable) < ReplyLanguage.MIN_WORDS
+                        if (stream == null && replyLanguage != null && !held &&
+                            ReplyLanguage.isOffTarget(speakable, replyLanguage)
+                        ) {
+                            wrongLanguage = true
+                        }
+                        if (!held && !wrongLanguage && speakable.length > streamedChars) {
+                            if (stream == null) stream = speech.answerStream()
+                            stream?.append(speakable.substring(streamedChars))
+                            streamedChars = speakable.length
+                        }
+                    }
+                    }
+                    if (adopted != null) {
+                        PlatformLogger.i(TAG, "EARLY_START turn adopted ${clock() - adopted.startedAt} ms after it started")
+                        events.emit("early_start", "adopted ms=${clock() - adopted.startedAt}")
+                        for (delta in adopted.tokens) onToken(delta)
+                        adopted.job.await()
+                    } else {
+                        brain.decide(
+                            audioPath = audioPath,
+                            images = listOfNotNull(questionPhoto),
+                            routeOnly = comingPhoto != null,
+                            session = cont?.let {
+                                SpokenSessionTurn(SpokenConversation.SESSION_KEY, it, note = if (it) SpokenConversation.takeNote() else null)
+                            },
+                            onToken = onToken,
+                        )
+                    }
                 }
                 return job to early
             }
@@ -435,24 +675,82 @@ class SpokenQuestionFlow(
                 if (answer.startsWith(MODEL_ERROR_PREFIX)) throw IllegalStateException(answer)
                 return answer
             }
-            // Self-contained answer: the recording again, with the photo or web text.
-            suspend fun answerRecording(images: List<String>, extra: String? = null): String =
-                checkedAnswer(brain.answerRecording(audioPath, images, extra))
-            // Answer in the open conversation, which already holds the recording; null when it is gone or
-            // the model asks for the camera again.
-            suspend fun answerInSession(text: String, images: List<String> = emptyList(), note: String? = null): String? {
-                if (continueSession == null) return null
-                fullReply()
+            // The answer that has been speaking since its first words (finished after the turn's events).
+            var streamedAnswer: SpokenAnswerStream? = null
+            // A later call's answer speaks as it is written, like the decision's answer: the stream opens on its first
+            // speakable text (never a tag, and nothing while it could still be only a tag) and becomes the turn's
+            // spoken answer when the call's reply is used. A reply that is not used (a bare tag, a failure) stops it.
+            suspend fun streaming(afterCue: Boolean, call: suspend (onToken: (String) -> Unit) -> String?): String? {
+                val text = StringBuilder()
+                var opened: SpokenAnswerStream? = null
+                var chars = 0
+                var offLanguage = false
+                fun speak(complete: Boolean) {
+                    val all = text.toString()
+                    // An error message is never spoken, not even its first words.
+                    val start = all.trimStart()
+                    if (start.startsWith(MODEL_ERROR_PREFIX) || (!complete && MODEL_ERROR_PREFIX.startsWith(start))) return
+                    val speakable = SpokenDecisionParser.speakablePrefix(all, complete)
+                    if (speakable.length <= chars) return
+                    // As for the decision's answer: the stream opens only once its first words are in the app language.
+                    // One in another language never opens it, so it is asked for again after the decision.
+                    if (opened == null && replyLanguage != null) {
+                        if (offLanguage || ReplyLanguage.wordCount(speakable) < ReplyLanguage.MIN_WORDS) return
+                        if (ReplyLanguage.isOffTarget(speakable, replyLanguage)) {
+                            offLanguage = true
+                            wrongLanguage = true
+                            return
+                        }
+                    }
+                    if (opened == null) opened = speech.answerStream(afterCue)?.also(laterStreams::add)
+                    val open = opened ?: return
+                    open.append(speakable.substring(chars))
+                    chars = speakable.length
+                }
                 val answer = try {
-                    checkedAnswer(brain.answerInSession(text, images, note))
-                } catch (gone: SpokenSessionUnavailableException) {
-                    PlatformLogger.i(TAG, "Spoken answer outside the conversation: ${gone.message}")
+                    call { delta ->
+                        text.append(delta)
+                        speak(complete = false)
+                    }
+                } catch (failure: Throwable) {
+                    opened?.let { laterStreams.remove(it); it.cancel() }
+                    throw failure
+                }
+                if (answer == null) {
+                    opened?.let { laterStreams.remove(it); it.cancel() }
                     return null
                 }
-                // Every reply starts with a route tag, so the answer may come as "[camera] Those are yellow
-                // socks."; only a bare tag (asking for the camera again) is unusable.
-                return SpokenDecisionParser.clean(answer).takeIf { it.isNotBlank() }
-                    ?: null.also { PlatformLogger.i(TAG, "Answer in the conversation not usable: chars=${answer.length}") }
+                if (opened != null) {
+                    speak(complete = true)
+                    streamedAnswer = opened
+                }
+                return answer
+            }
+            // Self-contained answer: the recording again, with the photo or web text.
+            suspend fun answerRecording(images: List<String>, extra: String? = null, afterCue: Boolean = false): String =
+                streaming(afterCue) { onToken -> checkedAnswer(brain.answerRecording(audioPath, images, extra, onToken)) }!!
+            // Answer in the open conversation, which already holds the recording; null when it is gone or
+            // the model asks for the camera again.
+            suspend fun answerInSession(
+                text: String,
+                images: List<String> = emptyList(),
+                note: String? = null,
+                afterCue: Boolean = false,
+            ): String? {
+                if (continueSession == null) return null
+                fullReply()
+                return streaming(afterCue) { onToken ->
+                    val answer = try {
+                        checkedAnswer(brain.answerInSession(text, images, note, onToken))
+                    } catch (gone: SpokenSessionUnavailableException) {
+                        PlatformLogger.i(TAG, "Spoken answer outside the conversation: ${gone.message}")
+                        return@streaming null
+                    }
+                    // Every reply starts with a route tag, so the answer may come as "[camera] Those are yellow
+                    // socks."; only a bare tag (asking for the camera again) is unusable.
+                    SpokenDecisionParser.clean(answer).takeIf { it.isNotBlank() }
+                        ?: null.also { PlatformLogger.i(TAG, "Answer in the conversation not usable: chars=${answer.length}") }
+                }
             }
 
             // A photo question answered from its photo without a decision (bare [camera], or [phone] with no phone
@@ -469,8 +767,6 @@ class SpokenQuestionFlow(
                     ?: answerRecording(listOfNotNull(photo)).also { SpokenConversation.pendingNote = "You told them: $it" }
             }
 
-            // The answer that has been speaking since its first words (finished after the turn's events).
-            var streamedAnswer: SpokenAnswerStream? = null
             // The web text a [search] answer was written from (kept for asking it again in the app language).
             var webNote: String? = null
             var spokenReply: String? = when (decision.route) {
@@ -490,11 +786,15 @@ class SpokenQuestionFlow(
                 }
                 SpokenRoute.CAMERA -> if (comingPhoto != null) answerWithComingPhoto(comingPhoto) else {
                     speech.queueCue(SpokenCue.LOOKING)
-                    photoPath = withTimeoutOrNull(settings.photoTimeoutMs) { actions.takePhoto() }
+                    photoPath = withTimeoutOrNull(settings.photoTimeoutMs) {
+                        // The photo asked for at the end of speech; a new one only when that one failed.
+                        prefetched?.await().also { prefetchUsed = prefetched != null }?.also { events.emit("photo_prefetch", "used") }
+                            ?: actions.takePhoto()
+                    }
                     if (photoPath == null) PlatformLogger.w(TAG, "Spoken decision: no photo from the glasses; answering without it")
                     answeredWithPhoto = photoPath != null
-                    photoPath?.let { answerInSession("", listOf(it), note = PHOTO_NOTE) }
-                        ?: answerRecording(listOfNotNull(photoPath)).also { SpokenConversation.pendingNote = "You told them: $it" }
+                    photoPath?.let { answerInSession("", listOf(it), note = PHOTO_NOTE, afterCue = true) }
+                        ?: answerRecording(listOfNotNull(photoPath), afterCue = true).also { SpokenConversation.pendingNote = "You told them: $it" }
                 }
                 SpokenRoute.SEARCH -> {
                     speech.queueCue(SpokenCue.CHECKING_WEB)
@@ -507,7 +807,7 @@ class SpokenQuestionFlow(
                     )
                     val englishSpeaker = speech.englishSpeaker()
                     suspend fun answerFrom(webText: String): String =
-                        answerInSession(webText) ?: answerRecording(listOfNotNull(questionPhoto), webText).also {
+                        answerInSession(webText, afterCue = true) ?: answerRecording(listOfNotNull(questionPhoto), webText, afterCue = true).also {
                             SpokenConversation.pendingNote = "You told them: $it"
                         }
                     when (val plan = WebAnswerPolicy.plan(web, englishSpeaker)) {
@@ -535,6 +835,11 @@ class SpokenQuestionFlow(
                     null
                 }
                 SpokenRoute.IGNORE -> null
+                SpokenRoute.WALK, SpokenRoute.CAPTIONS, SpokenRoute.TRANSLATE, SpokenRoute.NOTES, SpokenRoute.REMIND -> {
+                    val command = PluginCommand.of(decision.route, decision.payload)
+                    events.emit("plugin_command", "route=${decision.route.tag} command=$command")
+                    actions.runPluginCommand(decision.route, command)?.also { SpokenConversation.pendingNote = "You told them: $it" }
+                }
             }
             // A model's answer in another language than the app's is asked for once more in the app language before it
             // is spoken (a streamed answer was judged on its first words before it started).
@@ -598,9 +903,18 @@ class SpokenQuestionFlow(
             return decision.route
         } catch (failure: Throwable) {
             stream?.cancel()
+            laterStreams.forEach { it.cancel() }
             throw failure
         } finally {
             photoPath?.let(actions::deletePhoto)
+            // An unused photo from the end of speech is deleted once it is in (its transfer is not interrupted).
+            if (prefetched != null && !prefetchUsed) {
+                prefetched.invokeOnCompletion { failure ->
+                    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                    if (failure == null) prefetched.getCompleted()?.let(actions::deletePhoto)
+                }
+                events.emit("photo_prefetch", "unused")
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 package com.fersaiyan.cyanbridge.ai.vision
 
+import com.fersaiyan.cyanbridge.shared.assistant.SpokenRoute
 import java.util.Locale
 
 data class ImageQuestionSettings(
@@ -70,18 +71,18 @@ object ImageQuestionDefaults {
         else -> "Initializing local model."
     }
 
-    fun listeningCueForLanguage(languageTag: String): String = when (
+    fun followUpCueForLanguage(languageTag: String): String = when (
         Locale.forLanguageTag(languageTag).language.lowercase(Locale.ROOT)
     ) {
-        "pt" -> "Estou ouvindo."
-        "es" -> "Te escucho."
-        "de" -> "Ich höre zu."
-        "fr" -> "Je vous écoute."
-        "it" -> "Ti ascolto."
-        "zh" -> "我在听。"
-        "ko" -> "듣고 있습니다."
-        "ru" -> "Я слушаю."
-        else -> "I am listening."
+        "pt" -> "Mais alguma coisa?"
+        "es" -> "¿Algo más?"
+        "de" -> "Sonst noch etwas?"
+        "fr" -> "Autre chose ?"
+        "it" -> "Altro?"
+        "zh" -> "还有别的吗？"
+        "ko" -> "다른 건요?"
+        "ru" -> "Что-нибудь ещё?"
+        else -> "Anything else?"
     }
 
     /** Spoken instead of an answer when "Answer only my voice" heard someone else. */
@@ -152,36 +153,37 @@ object ImageQuestionDefaults {
      * heard: on short or noisy glasses recordings the model sometimes took English for Spanish and answered in it.
      */
     fun spokenQuestionInstruction(languageTag: String, allowQuestionEcho: Boolean = false): String = buildString {
-        append("You are the voice assistant in the user's smart glasses. The user talks to you out loud: their message ")
-        append("is a recording of their voice, sometimes together with a photo from the glasses camera of what they are ")
-        append("looking at. Reply directly to what they said. ")
+        append("You are the voice assistant in the user's smart glasses. Their message is a recording of their voice, ")
+        append("sometimes with a photo from the glasses camera. Reply to what they said. ")
         append(replyLanguageInstruction(languageTag)).append(' ')
-        if (!allowQuestionEcho) append("Never repeat, quote or transcribe their words. ")
-        append("Use the photo only when their words refer to something they see.")
+        if (!allowQuestionEcho) append("Never repeat their words. ")
+        append("Use the photo only when they refer to something they see.")
     }
 
     /**
-     * Route tags the spoken-question decision turn starts with (shared/assistant/SpokenDecision.kt). Kept in
-     * sync with tools/benchmarks/eval_spoken_route_tags.py (ROUTES_V5A), where it is scored on the host
-     * (2026-10-24: 119/142 greedy over 9 languages and 7 classes, v3 118). The search query is asked in
-     * English for DuckDuckGo Search Assist (ai/search/WebSearchAssist.kt).
+     * Route tags the spoken-question decision turn starts with (shared/assistant/SpokenDecision.kt). Kept in sync with
+     * tools/benchmarks/eval_spoken_route_tags.py (ROUTES_TIGHT_MID3), where it is scored on the host. 2026-12-01 trim
+     * (~/nvme_tmp/smart-prompt-trim-20261130): system turn 622 -> 551 Gemma tokens; same 162 recordings, greedy, with
+     * day counts expected on [search]: voice 98 -> 116/144, photo 123 -> 132/162, no-phone voice 98 -> 115/144, no-phone
+     * photo 125 -> 139/162. The model reads the weekday off the clock line but miscounts days (0 right on the host), so
+     * counting days goes to the web. The examples carry [ignore]/[live] (without them ignore fell to 1-3/15). The search
+     * query is asked in English for DuckDuckGo Search Assist (ai/search/WebSearchAssist.kt).
      */
     const val SPOKEN_DECISION_ROUTES =
-        "Begin every reply with exactly one tag in square brackets, chosen by what answering needs:\n" +
-            "[camera] and nothing else: the question is about something the user is looking at, holding or pointing to (\"this\", \"these\", \"that\", \"here\", read this, what color, how much is this, which one, what is this). You cannot see without the camera, so never guess what they see.\n" +
-            "[search] then a short web search query in English: it needs current information from the internet (weather, news, prices, exchange rates, scores, opening hours, schedules, traffic).\n" +
-            "[live] and nothing else: they want to start Gemini Live or live mode, a continuous conversation with you, or want you to keep watching and describing while they move. Starting Gemini Live is always [live], never [phone].\n" +
-            "[phone] then the task in one short sentence: they ask you to do something on their phone (open an app, play music, call, send a message, set a timer or alarm, turn something on or off, navigate).\n" +
-            "[ignore] and nothing else: they are not talking to you. They talk to another person (calling them by a name or a pet name like honey or mom, or talking on a phone call: greetings, goodbyes, \"I'll be there soon\"), or they want to stop (never mind, that's all, forget it). Do not reply to these.\n" +
-            "[answer] then your answer: anything else you can answer from what they said, the current local time you were given and what you know.\n" +
-            "Examples (the user's words are written here; in the conversation they are spoken):\n" +
+        "Start every reply with one tag:\n" +
+            "[camera] alone: it is about something they look at, hold or point to (this, these, that, here, read this, what color, how much is this, which one). You can't see without the camera; never guess.\n" +
+            "[search] then a short web search query in English: it needs current information (weather, news, prices, exchange rates, scores, opening hours, schedules, traffic) or counting days to or between dates (days until a holiday, holidays left this year).\n" +
+            "[live] alone: they want to start Gemini Live or live mode, just talk with you, or have you keep describing while they move. Gemini Live is always [live], never [phone].\n" +
+            "[phone] then the task in one short sentence: do something on their phone (open an app, play music, call, send a message, set a timer or alarm, turn something on or off, navigate).\n" +
+            "[ignore] alone: they are not talking to you: they talk to another person (by name or a pet name like honey or mom, or on a phone call: greetings, goodbyes, \"I'll be there soon\"), or they want to stop (never mind, that's all).\n" +
+            "[answer] then your answer: anything else, from what they said, the local time you were given (only to read the current day, date or time) and what you know.\n" +
+            "Examples (spoken in the conversation):\n" +
             "\"What color is this shirt?\" -> [camera]\n" +
-            "\"What does this sign say?\" -> [camera]\n" +
             "\"What's 15 percent of 80?\" -> [answer] 12.\n" +
             "\"What day is it today?\" -> [answer] It's Friday.\n" +
             "\"Will it rain tomorrow?\" -> [search] rain forecast tomorrow\n" +
+            "\"How many weeks until New Year?\" -> [search] weeks until New Year\n" +
             "\"Play some jazz on YouTube.\" -> [phone] Play jazz on YouTube.\n" +
-            "\"Turn on do not disturb.\" -> [phone] Turn on do not disturb.\n" +
             "\"Can you start Gemini Live?\" -> [live]\n" +
             "\"Let's just talk for a while.\" -> [live]\n" +
             "\"Sure, I'm leaving the office now, talk later.\" -> [ignore]\n" +
@@ -190,7 +192,7 @@ object ImageQuestionDefaults {
 
     /** The [phone] route line of [SPOKEN_DECISION_ROUTES]. */
     private const val PHONE_ROUTE_LINE =
-        "[phone] then the task in one short sentence: they ask you to do something on their phone (open an app, play music, call, send a message, set a timer or alarm, turn something on or off, navigate).\n"
+        "[phone] then the task in one short sentence: do something on their phone (open an app, play music, call, send a message, set a timer or alarm, turn something on or off, navigate).\n"
 
     /**
      * [SPOKEN_DECISION_ROUTES] without the [phone] route, for users without the Local Agent
@@ -200,22 +202,117 @@ object ImageQuestionDefaults {
      */
     val SPOKEN_DECISION_ROUTES_NO_PHONE: String = SPOKEN_DECISION_ROUTES
         .replace(PHONE_ROUTE_LINE, "")
-        .replace(" Starting Gemini Live is always [live], never [phone].", " Starting Gemini Live is always [live].")
+        .replace(" Gemini Live is always [live], never [phone].", " Gemini Live is always [live].")
         .replace(
-            "the current local time you were given and what you know.\n",
-            "the current local time you were given and what you know. If they ask you to do something on their phone " +
+            "the local time you were given (only to read the current day, date or time) and what you know.\n",
+            "the local time you were given (only to read the current day, date or time) and what you know. If they ask you " +
+                "to do something on their phone " +
                 "(open an app, play music, call, send a message, set a timer or alarm), say in one short sentence that you " +
                 "can't control their phone.\n",
         )
         .replace(
-            "\"Play some jazz on YouTube.\" -> [phone] Play jazz on YouTube.\n\"Turn on do not disturb.\" -> [phone] Turn on do not disturb.\n",
+            "\"Play some jazz on YouTube.\" -> [phone] Play jazz on YouTube.\n",
             "\"Play some jazz on YouTube.\" -> [answer] Sorry, I can't control your phone.\n",
         )
         .also { check("[phone]" !in it) }
 
-    /** The route list of a decision turn: with [phone] only when the Local Agent can run phone tasks. */
-    fun spokenDecisionRoutes(phoneTasks: Boolean): String =
-        if (phoneTasks) SPOKEN_DECISION_ROUTES else SPOKEN_DECISION_ROUTES_NO_PHONE
+    /**
+     * A native plugin the decision turn can start and stop by voice: its rule goes before the [ignore] rule and its
+     * example before the Live examples, only while the plugin is on in Plugins (PluginVoiceRoutes). Kept short: each
+     * one costs the small local models tokens in the cached system turn. Kept in sync with
+     * tools/benchmarks/eval_spoken_route_tags.py (PLUGIN_ROUTES), where they are scored on the host.
+     */
+    enum class PluginRoute(
+        val route: SpokenRoute,
+        val rule: String,
+        val example: String,
+        val stopExample: String?,
+        /** Named in the user turn while the plugin runs ([runningPluginsInstruction]); null: never named. */
+        val runningName: String?,
+    ) {
+        WALK(
+            SpokenRoute.WALK,
+            "[walk] start or stop: Walking Aid, which describes the way ahead and warns of obstacles while they walk.\n",
+            "\"Help me walk to the bus stop.\" -> [walk] start\n",
+            "\"Stop the walking aid.\" -> [walk] stop\n",
+            "Walking Aid",
+        ),
+        CAPTIONS(
+            SpokenRoute.CAPTIONS,
+            "[captions] start or stop: live captions of what people around them say.\n",
+            "\"Turn on captions.\" -> [captions] start\n",
+            "\"Stop the captions.\" -> [captions] stop\n",
+            "live captions",
+        ),
+        TRANSLATE(
+            SpokenRoute.TRANSLATE,
+            "[translate] start or stop: keep translating what people around them say (one phrase to translate is [answer]).\n",
+            "\"Translate what she's saying.\" -> [translate] start\n",
+            "\"Stop translating.\" -> [translate] stop\n",
+            "translation",
+        ),
+        NOTES(
+            SpokenRoute.NOTES,
+            "[notes] start, stop or summary: record a meeting or class and make notes of it.\n",
+            "\"Take notes of this meeting.\" -> [notes] start\n",
+            "\"Stop the meeting notes.\" -> [notes] stop\n",
+            "meeting notes",
+        ),
+        REMIND(
+            SpokenRoute.REMIND,
+            // Natural English with 12-hour times won the host bench (2026-12-06, N2): the model copies "6 PM" far better
+            // than it converts it, and structured kinds sent timed reminders to alarms on photo questions.
+            "[remind] then the task in a few English words with its time as today, tomorrow or a weekday plus the time " +
+                "with AM or PM, or in N minutes/hours: alarms, timers, reminders and to-dos (wake me up, set an alarm or " +
+                "timer, remind me to, add to my list).\n",
+            "\"Wake me up at six tomorrow.\" -> [remind] Alarm tomorrow 6 AM.\n" +
+                "\"Remind me in an hour to call Ana.\" -> [remind] Call Ana in 1 hour.\n",
+            null,
+            null,
+        ),
+    }
+
+    private const val IGNORE_RULE_START = "[ignore] alone:"
+    // While Remind Me is on it owns alarms and timers: [phone] (and the no-phone answer) no longer list them, and one
+    // more talk-to-others example keeps such speech on [ignore] (it drifted to the reminder tag on the host).
+    private const val PHONE_TASKS_WITH_ALARMS = "call, send a message, set a timer or alarm, turn something on or off, navigate)"
+    private const val PHONE_TASKS_WITHOUT_ALARMS = "call, send a message, turn something on or off, navigate)"
+    private const val NO_PHONE_TASKS_WITH_ALARMS = "call, send a message, set a timer or alarm)"
+    private const val NO_PHONE_TASKS_WITHOUT_ALARMS = "call, send a message)"
+    private const val LAST_TALK_TO_OTHERS_EXAMPLE = "\"Pedro, pass me the salt.\" -> [ignore]\n"
+    private const val EXTRA_IGNORE_EXAMPLE = "\"Mom, can you hand me my jacket?\" -> [ignore]\n"
+    private const val LIVE_EXAMPLE_START = "\"Can you start Gemini Live?\" -> [live]\n"
+
+    /**
+     * The user-turn line naming the plugins running now (after the clock), or null when none is. Without it Gemma 4
+     * E2B almost never routed a "stop" to its plugin (host 2026-12-05: stop rows 0-2/9 per plugin, with it 5-9/9).
+     * It is not in the cached system turn, so it costs no prefill.
+     */
+    fun runningPluginsInstruction(running: Collection<PluginRoute>): String? =
+        PluginRoute.entries.filter { it in running }.mapNotNull { it.runningName }.takeIf { it.isNotEmpty() }
+            ?.joinToString(", ", prefix = "Running now: ", postfix = ".")
+
+    /**
+     * The route list of a decision turn: with [phone] only when the Local Agent can run phone tasks, plus the rule and
+     * example of each plugin in [plugins] (in [PluginRoute] order, so one setup always gives the same text and the same
+     * prefill-cache key), and one "stop" example for the first plugin that has one.
+     */
+    fun spokenDecisionRoutes(phoneTasks: Boolean, plugins: Set<PluginRoute> = emptySet()): String {
+        val base = if (phoneTasks) SPOKEN_DECISION_ROUTES else SPOKEN_DECISION_ROUTES_NO_PHONE
+        val on = PluginRoute.entries.filter { it in plugins }
+        if (on.isEmpty()) return base
+        check(IGNORE_RULE_START in base && LIVE_EXAMPLE_START in base)
+        val examples = on.joinToString("") { it.example } + on.firstNotNullOfOrNull { it.stopExample }.orEmpty()
+        val routes = base
+            .replace(IGNORE_RULE_START, on.joinToString("") { it.rule } + IGNORE_RULE_START)
+            .replace(LIVE_EXAMPLE_START, examples + LIVE_EXAMPLE_START)
+        if (PluginRoute.REMIND !in plugins) return routes
+        check(LAST_TALK_TO_OTHERS_EXAMPLE in routes)
+        return routes
+            .replace(PHONE_TASKS_WITH_ALARMS, PHONE_TASKS_WITHOUT_ALARMS)
+            .replace(NO_PHONE_TASKS_WITH_ALARMS, NO_PHONE_TASKS_WITHOUT_ALARMS)
+            .replace(LAST_TALK_TO_OTHERS_EXAMPLE, LAST_TALK_TO_OTHERS_EXAMPLE + EXTRA_IGNORE_EXAMPLE)
+    }
 
     /**
      * A photo question decided with [SPOKEN_DECISION_ROUTES] (the photo button with the SMART decision): the system

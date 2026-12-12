@@ -1,5 +1,7 @@
 package com.fersaiyan.cyanbridge.shared.platform
 
+import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
+import com.fersaiyan.cyanbridge.shared.ble.SdkGlassesRegistry
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Box
@@ -18,8 +20,6 @@ import androidx.compose.ui.uikit.ComposeUIViewControllerConfiguration
 import androidx.compose.ui.uikit.OnFocusBehavior
 import androidx.compose.ui.window.ComposeUIViewController
 import com.fersaiyan.cyanbridge.shared.appearance.AppearanceSettingsStore
-import com.fersaiyan.cyanbridge.shared.billing.ProSubscriptionAction
-import com.fersaiyan.cyanbridge.shared.billing.ProSubscriptionUiState
 import com.fersaiyan.cyanbridge.shared.glasses.GlassesDashboardAction
 import com.fersaiyan.cyanbridge.shared.glasses.GlassesDashboardUiState
 import com.fersaiyan.cyanbridge.shared.localmodels.LocalModelsPlatformFeatures
@@ -33,17 +33,11 @@ import com.fersaiyan.cyanbridge.shared.ui.SystemBackHandler
 import com.fersaiyan.cyanbridge.shared.ui.localmodels.LocalModelsConfigureScreen
 import com.fersaiyan.cyanbridge.shared.ui.onboarding.OnboardingScreen
 import com.fersaiyan.cyanbridge.shared.ui.theme.CyanBridgeMaterialTheme
+import com.fersaiyan.cyanbridge.shared.voiceprofile.IosVoiceEnrollment
+import com.fersaiyan.cyanbridge.shared.voiceprofile.IosVoiceEnrollmentScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import platform.UIKit.UIAccessibilityIsVoiceOverRunning
-
-private val IOS_PRO_SUBSCRIPTION_STATE = ProSubscriptionUiState(
-    status = "iOS checkout is unavailable until account sign-in and verified billing are implemented. Pro is not active.",
-    selectedPlan = "free_trial",
-    webCheckoutAvailable = false,
-    isSubscribed = false,
-)
-
 
 /**
  * Initialize CyanBridgeServices with iOS implementations and return the ComposeUIViewController.
@@ -61,6 +55,10 @@ private fun ComposeUIViewControllerConfiguration.cyanBridgeDefaults() {
 }
 
 fun MainViewController() = ComposeUIViewController(configure = { cyanBridgeDefaults() }) {
+    // Which curated LiteRT-LM packages this build runs, before onboarding picks a starter model (Android: MyApplication).
+    IosModelCatalog.registerRuntimeVersion()
+    // Android 2.6.0 MyApplication: local first, Gemini Live on request (once).
+    IosLocalFirstMigration.runOnce()
     val controller = remember { IosAppController() }
     if (!CyanBridgeServices.isInitialized()) {
         controller.initializeServices()
@@ -74,6 +72,9 @@ fun MainViewController() = ComposeUIViewController(configure = { cyanBridgeDefau
 
 /** Used only by the simulator screenshot harness to exercise each root route. */
 fun MainViewControllerForDestination(destination: String) = ComposeUIViewController(configure = { cyanBridgeDefaults() }) {
+    IosModelCatalog.registerRuntimeVersion()
+    // Android 2.6.0 MyApplication: local first, Gemini Live on request (once).
+    IosLocalFirstMigration.runOnce()
     val controller = remember { IosAppController() }
     if (!CyanBridgeServices.isInitialized()) {
         controller.initializeServices()
@@ -130,10 +131,23 @@ private fun IosCyanBridgeApp(
 
     // Outside the language key below, so a language change on the welcome card keeps the flow.
     val onboarding = remember { iosOnboardingFlow() }
-    IosAccessibilityAndResumeEvents { onboarding.onScreenReaderChanged(UIAccessibilityIsVoiceOverRunning()) }
     val setupDone = onboarding.isCompleted
+    IosAccessibilityAndResumeEvents {
+        onboarding.onScreenReaderChanged(UIAccessibilityIsVoiceOverRunning())
+        // Android onAppOpened / onGlassesStart: resume a killed download, then the one-time model / Live dialogs.
+        if (onboarding.isCompleted) {
+            IosLocalModels.resumeInterruptedDownload()
+            IosLiveVoiceTip.maybeShow()
+        }
+    }
     // Bluetooth starts (and iOS asks for it) from the glasses step on first run; at once afterwards.
-    LaunchedEffect(setupDone) { if (setupDone) controller.bleManager.activate() }
+    LaunchedEffect(setupDone) {
+        if (setupDone) {
+            controller.bleManager.activate()
+            IosLocalModels.resumeInterruptedDownload()
+            IosLiveVoiceTip.maybeShow()
+        }
+    }
 
     // Re-keying on the language rebuilds the tree so Compose resources pick up the new locale.
     key(IosAppLanguage.selectedId) {
@@ -144,7 +158,7 @@ private fun IosCyanBridgeApp(
     CyanBridgeMaterialTheme(settings = appearanceSettings) {
         if (!setupDone) {
             Box(modifier = Modifier.fillMaxSize()) {
-                IosOnboardingFlow(onboarding, controller)
+                IosOnboardingFlow(onboarding, controller, onPurposeAnswered = { appearanceSettings = appearanceStore.load() })
                 DeviceBindOverlay(controller)
             }
             return@CyanBridgeMaterialTheme
@@ -164,11 +178,17 @@ private fun IosCyanBridgeApp(
                     appearanceSettings = appearanceStore.load()
                 },
                 useSharedDestinations = true,
-                proSubscriptionState = IOS_PRO_SUBSCRIPTION_STATE,
-                onProSubscriptionAction = ::iosProSubscriptionActionStatus,
+                // Settings ▸ Subscription: Pro account sign-in, status and models (IosProSubscription.kt).
+                proSubscriptionContent = { onBack -> IosProSubscriptionDestination(onBack, onStartGeminiLive = { controller.startGeminiLive() }) },
                 hiddenDestinations = setOf(AppDestination.PLUGINS),
+                // Accessible mode's "Repeat answer": through the glasses when connected, else the phone speaker.
+                onSpeakText = controller::speakAloud,
+                // "Hey Cyan, modo live" from a button; the Live card over every screen has Stop.
+                onStartLive = { controller.startGeminiLive() },
             )
             DeviceBindOverlay(controller)
+            // Gemini Live status card (Connecting / Listening / Speaking, Stop) over every screen while it runs.
+            com.fersaiyan.cyanbridge.shared.live.IosGeminiLiveOverlay()
             if (IosLocalModels.isOpen) {
                 SystemBackHandler { IosLocalModels.handle(com.fersaiyan.cyanbridge.shared.localmodels.LocalModelsAction.Back) }
                 LocalModelsConfigureScreen(
@@ -178,8 +198,24 @@ private fun IosCyanBridgeApp(
                     onCatalogSearchQueryChange = IosLocalModels::onCatalogSearchQueryChange,
                 )
             }
+            // Android 2.6.0: "no local model downloaded" (download / Gemini Live / later), else the Live voice tip, once.
+            IosLiveVoiceTip.Dialog(
+                otherDialogShown = IosLocalModels.isOpen || onboarding.screen is OnboardingScreen.VisionOffer,
+                startGeminiLive = { controller.startGeminiLive() },
+            )
+            // Settings ▸ Voice profile ▸ Enroll: the enrollment screen over the app.
+            if (IosVoiceEnrollment.isOpen) {
+                IosVoiceEnrollmentScreen(
+                    stepIndex = null,
+                    stepCount = null,
+                    onBack = IosVoiceEnrollment::close,
+                    onNext = IosVoiceEnrollment::close,
+                )
+            }
             // VoiceOver came on after setup: the vision-assistance offer, once, over the app.
-            if (onboarding.screen is OnboardingScreen.VisionOffer) IosOnboardingFlow(onboarding, controller)
+            if (onboarding.screen is OnboardingScreen.VisionOffer) {
+                IosOnboardingFlow(onboarding, controller, onPurposeAnswered = { appearanceSettings = appearanceStore.load() })
+            }
         }
     }
     }
@@ -197,11 +233,13 @@ private fun DeviceBindOverlay(controller: IosAppController) {
         connectingDevice = bind.connectingDevice,
         selectedClass = bind.selectedClass,
         onScan = controller::startDeviceScan,
-        onPairMetaGlasses = controller::pairMetaGlasses,
+        // Only builds that register the Meta toolkit offer Meta pairing (SdkGlassesSetup.metaGlassesEnabled).
+        onPairMetaGlasses = if (SdkGlassesRegistry.isAvailable(DeviceClass.META_RAYBAN)) controller::pairMetaGlasses else null,
         onSelectDevice = controller::selectDevice,
         onSelectedClassChange = controller::selectDeviceClass,
         onConfirmConnection = controller::confirmConnection,
         onConfirmManualProtocol = controller::confirmManualProtocol,
+        onConfirmAqcProtocol = controller::confirmAqcProtocol,
         onDismissConnection = controller::dismissConnection,
         onBack = { controller.closeDeviceBind() },
     )
@@ -212,13 +250,6 @@ private object IosBackHandler : PlatformBackHandler {
     @OptIn(ExperimentalComposeUiApi::class)
     @Composable
     override fun Handle(enabled: Boolean, onBack: () -> Unit) = BackHandler(enabled, onBack)
-}
-
-private fun iosProSubscriptionActionStatus(action: ProSubscriptionAction): String = when (action) {
-    ProSubscriptionAction.SUBSCRIBE ->
-        "iOS billing is not available yet. No payment was started and no Pro entitlement was granted."
-    ProSubscriptionAction.DONATE ->
-        "iOS donations are not available yet. No payment was started."
 }
 
 /** Screenshot harness: waits for QCSDK to attach, then runs Test description. */

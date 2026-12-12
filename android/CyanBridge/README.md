@@ -48,25 +48,6 @@ JAVA_HOME=/opt/android-studio/jbr ./gradlew testDebugUnitTest
 JAVA_HOME=/opt/android-studio/jbr ./gradlew connectedDebugAndroidTest
 ```
 
-### Building without the Meta Wearables SDK
-
-Meta Ray-Ban support uses Meta's Wearables DAT SDK, which is downloaded from GitHub Packages and
-needs a GitHub token with `read:packages` (`META_GITHUB_TOKEN`, `GITHUB_TOKEN`, or `github_token`
-in `local.properties`). With no token the app still builds: Gradle compiles the stubs in
-`app/src/metadatoff/java` instead of `app/src/metadat/java`, `BuildConfig.META_DAT_ENABLED` is
-false, and the Meta screens say Meta Ray-Ban support isn't included in this build. Tests that
-need the SDK live in `app/src/testMetaDat` and `app/src/androidTestMetaDat` and only run with a
-token.
-
-To force the no-Meta build when one of those variables is set in your shell:
-
-```bash
-env -u META_GITHUB_TOKEN -u GITHUB_TOKEN ./gradlew :app:assembleDebug :app:testDebugUnitTest
-```
-
-When you change `MetaRaybanManager`'s public members or nested types, or
-`MetaCameraPermissionContract`, change both source sets so either build still compiles.
-
 ### Fast local device builds
 
 Gradle enables parallel projects, a 24-worker limit, build/configuration caches,
@@ -105,12 +86,18 @@ FFmpeg recording, and Android transport/AP notes.
 
 The `:llama-runtime` dependency is built automatically with the app. No manual
 llama.cpp checkout or `llamaSourceDir` argument is required. CMake downloads
-upstream revision `0c1e57098bba43ac29e6e3b677cdceebdd22334f`, verifies its pinned
+upstream llama.cpp v1.0.0 (`b1b770d90d94cad9e9ea5b993bdbc383a522fb28`), verifies its pinned
 SHA-256, and builds both llama.cpp and its multimodal `libmtmd` library. The
-first build needs Internet access to fetch that archive; subsequent builds
-reuse the source and native compilation state in CMake's staging directory.
-Gradle installs the pinned NDK/CMake toolchain through the configured Android
-SDK when needed.
+first build needs Internet access to fetch that archive (and KleidiAI for arm64);
+subsequent builds reuse the source and native compilation state in CMake's staging
+directory. Gradle installs the pinned NDK/CMake toolchain through the configured
+Android SDK when needed.
+
+llama.cpp's experimental Vulkan GPU path is off by default (wrong output on Adreno and
+PowerVR phones, slower than the CPU on Mali, 2026-11-25). To build it, pass `-PllamaVulkan=true`
+and point the build at a Vulkan SDK (`vulkan.sdk=/path/to/vulkansdk/<version>/x86_64` in
+`local.properties`, `-PvulkanSdk=...` or `$VULKAN_SDK`). Without it the build is CPU-only and the app says so. See
+[docs/localmodels-vulkan-runtime-integration.md](docs/localmodels-vulkan-runtime-integration.md).
 
 For development with an existing local checkout, `-PllamaSourceDir=/path/to/llama.cpp`
 is an optional override. The fast-build script accepts the equivalent
