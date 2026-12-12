@@ -23,12 +23,34 @@ object TaskerProfileGuidance {
             activity = activity,
             title = "Tasker file saved",
             message = "Saved $fileName.\n\n" +
-                "In Tasker, long-press $tab, choose $action, then select this file.",
+                "In Tasker, long-press $tab, choose $action, then select this file.\n\n" +
+                "If Tasker says a name already exists, delete the old CyanBridge items in Tasker first, then import again.",
             dismiss = ExpressiveDialogs.Action("Close"),
             neutral = ExpressiveDialogs.Action("Setup videos") { openTutorial(activity) },
             confirm = ExpressiveDialogs.Action("Import in Tasker") {
                 if (!openImporter(activity, uri, fileName)) openTasker(activity)
             },
+        )
+    }
+
+    /**
+     * Before Tasker sees [xml], lists the names it would add and asks the user to delete any old copies, because
+     * Tasker refuses an import whose names already exist. [onImport] runs when the user taps Import, or at once
+     * when the file names nothing.
+     */
+    fun confirmImport(activity: Activity, xml: String, onImport: () -> Unit) {
+        val names = TaskerImportNames.parse(xml)
+        if (names.isEmpty) {
+            onImport()
+            return
+        }
+        ExpressiveDialogs.alert(
+            activity = activity,
+            title = "Remove any old copy first",
+            message = names.replaceInstructions(),
+            confirm = ExpressiveDialogs.Action("Import") { onImport() },
+            neutral = ExpressiveDialogs.Action("Open Tasker") { openTasker(activity) },
+            dismiss = ExpressiveDialogs.Action("Cancel"),
         )
     }
 
