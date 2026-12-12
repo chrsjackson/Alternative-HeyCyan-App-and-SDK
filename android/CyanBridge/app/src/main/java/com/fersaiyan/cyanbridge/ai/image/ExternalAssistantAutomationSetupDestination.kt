@@ -143,8 +143,15 @@ class ExternalAssistantAutomationSetupDestination : NavScreen() {
             .onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) }
     }
 
-    /** Opens Tasker's importer with the bundled profile, or saves it where the user chooses. */
+    /** Asks the user to clear any old copy (Tasker refuses names that exist), then hands the profile to Tasker. */
     private fun importProfile(assetName: String) {
+        val xml = runCatching { assets.open(assetName).bufferedReader().use { it.readText() } }.getOrDefault("")
+        TaskerProfileGuidance.confirmImport(activity, xml) { handOffProfile(assetName) }
+    }
+
+    /** Opens Tasker's importer with the bundled profile, or saves it where the user chooses. */
+    private fun handOffProfile(assetName: String) {
+        if (isFinishing || isDestroyed) return
         val fileName = assetName.substringAfterLast('/').removeSuffix(".xml") + ".prf.xml"
         val profileFile = File(cacheDir, "tasker/$fileName")
         val imported = runCatching {

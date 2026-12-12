@@ -364,7 +364,7 @@ class CommunityPluginsDestination : NavScreen() {
             val result = runCatching { downloadTaskerProject(link, sourceFileName) }
             withContext(Dispatchers.Main) {
                 val screen = screenRef.get()?.takeUnless { it.isFinishing || it.isDestroyed }
-                result.onSuccess { file ->
+                result.onSuccess { (file, xml) ->
                     if (screen == null) {
                         Toast.makeText(
                             appContext,
@@ -373,22 +373,9 @@ class CommunityPluginsDestination : NavScreen() {
                         ).show()
                         return@onSuccess
                     }
-                    val uri = FileProvider.getUriForFile(
-                        screen,
-                        "${screen.packageName}.fileprovider",
-                        file,
-                    )
-                    if (!TaskerProfileGuidance.openImporter(screen, uri, sourceFileName)) {
-                        val fallbackFileName = taskerDownloadFileName(sourceFileName, System.currentTimeMillis())
-                        screen.pendingTaskerDownloadTitle = plugin.title
-                        screen.pendingTaskerDownloadUrl = link
-                        screen.pendingTaskerDownloadFileName = fallbackFileName
-                        Toast.makeText(
-                            screen,
-                            "Tasker could not import directly. Choose where to save the project.",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        screen.saveTaskerProfileLauncher.launch(fallbackFileName)
+                    // Tasker refuses names that already exist, so the user clears any old copy first.
+                    TaskerProfileGuidance.confirmImport(screen.activity, xml) {
+                        screen.handOffTaskerProject(plugin, link, sourceFileName, file)
                     }
                 }.onFailure { error ->
                     Toast.makeText(
@@ -401,7 +388,30 @@ class CommunityPluginsDestination : NavScreen() {
         }
     }
 
-    private fun downloadTaskerProject(link: String, fileName: String): File {
+    private fun handOffTaskerProject(
+        plugin: CommunityPluginCardData,
+        link: String,
+        sourceFileName: String,
+        file: File,
+    ) {
+        if (isFinishing || isDestroyed) return
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        if (!TaskerProfileGuidance.openImporter(this, uri, sourceFileName)) {
+            val fallbackFileName = taskerDownloadFileName(sourceFileName, System.currentTimeMillis())
+            pendingTaskerDownloadTitle = plugin.title
+            pendingTaskerDownloadUrl = link
+            pendingTaskerDownloadFileName = fallbackFileName
+            Toast.makeText(
+                this,
+                "Tasker could not import directly. Choose where to save the project.",
+                Toast.LENGTH_LONG,
+            ).show()
+            saveTaskerProfileLauncher.launch(fallbackFileName)
+        }
+    }
+
+    /** Downloads and checks a Tasker project; returns the cached file and its XML. */
+    private fun downloadTaskerProject(link: String, fileName: String): Pair<File, String> {
         val connection = java.net.URL(link).openConnection() as java.net.HttpURLConnection
         val xml = try {
             connection.connectTimeout = 10_000
@@ -421,7 +431,7 @@ class CommunityPluginsDestination : NavScreen() {
         temporary.writeText(xml, Charsets.UTF_8)
         if (destination.exists()) check(destination.delete()) { "Could not replace the cached Tasker project" }
         check(temporary.renameTo(destination)) { "Could not finish the Tasker project download" }
-        return destination
+        return destination to xml
     }
 
     private fun saveTaskerProfile(title: String, link: String, fileName: String, destination: Uri) {
